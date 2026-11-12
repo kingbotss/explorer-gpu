@@ -1,0 +1,1202 @@
+// A multiline Rust/GPUI editor; no native text control or webview.
+use crate::input::{Input, InputEvent};
+use explorer::{
+    editor::{Document, Row, rows},
+    text::Text,
+};
+use gpui::{prelude::*, *};
+use std::{io, ops::Range, path::Path};
+
+#[derive(Clone, Copy)]
+enum Command {
+    Save,
+    SaveAs,
+    Find,
+    Next,
+    Replace,
+    ReplaceAll,
+    Undo,
+    Redo,
+    Wrap,
+    Reload,
+    Smaller,
+    Larger,
+    Close,
+    Discard,
+    Cancel,
+    Quit,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Pending {
+    Close,
+    Quit,
+    Reload,
+}
+struct PaintedRow {
+    row: Row,
+    line: ShapedLine,
+    y: Pixels,
+}
+pub struct CodeEditor {
+    document: Document,
+    focus: FocusHandle,
+    query: Entity<Input>,
+    replacement: Entity<Input>,
+    find: bool,
+    wrap: bool,
+    font_size: f32,
+    top: usize,
+    wheel_remainder: f32,
+    left: Pixels,
+    viewport: usize,
+    layout: Vec<PaintedRow>,
+    bounds: Option<Bounds<Pixels>>,
+    dragging: bool,
+    reveal: bool,
+    notice: Option<String>,
+    pending: Option<Pending>,
+    saving: bool,
+}
+pub fn open(path: &Path, cx: &mut App) -> io::Result<()> {
+    crate::editor_quit::install(cx)?;
+    let path = std::fs::canonicalize(path)?;
+    for handle in cx.windows() {
+        if let Some(handle) = handle.downcast::<CodeEditor>() {
+            let same = handle
+                .read(cx)
+                .map(|editor| editor.document.path == path)
+                .unwrap_or(false);
+            if same {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                return Ok(());
+            }
+        }
+    }
+    let document = Document::open(&path)?;
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1100.), px(780.)),
+                cx,
+            ))),
+            window_min_size: Some(size(px(800.), px(420.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Text editor".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        |window, cx| cx.new(|cx| CodeEditor::new(document, window, cx)),
+    )
+    .map_err(|error| io::Error::other(error.to_string()))?;
+    crate::native::set_main_window_count(cx.windows().len());
+    Ok(())
+}
+impl CodeEditor {
+    fn new(document: Document, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window);
+        let query = cx.new(|cx| Input::new("Find (case sensitive)", cx));
+        let replacement = cx.new(|cx| Input::new("Replace with", cx));
+        cx.subscribe_in(&query, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::Submit) {
+                this.command(Command::Next, window, cx)
+            }
+        })
+        .detach();
+        cx.subscribe_in(&replacement, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::Submit) {
+                this.command(Command::Replace, window, cx)
+            }
+        })
+        .detach();
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_window, cx| {
+            weak.update(cx, |this, cx| {
+                if this.saving || this.pending == Some(Pending::Quit) {
+                    return false;
+                }
+                if this.document.dirty() {
+                    this.pending = Some(Pending::Close);
+                    cx.notify();
+                    false
+                } else {
+                    true
+                }
+            })
+            .unwrap_or(true)
+        });
+        Self {
+            document,
+            focus,
+            query,
+            replacement,
+            find: false,
+            wrap: false,
+            font_size: 13.,
+            top: 0,
+            wheel_remainder: 0.,
+            left: px(0.),
+            viewport: 30,
+            layout: Vec::new(),
+            bounds: None,
+            dragging: false,
+            reveal: true,
+            notice: None,
+            pending: None,
+            saving: false,
+        }
+    }
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.reveal = true;
+        self.notice = None;
+        cx.notify();
+    }
+    fn completed_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.notice = Some("Saved".into());
+        match self.pending.take() {
+            Some(Pending::Close) => window.remove_window(),
+            Some(Pending::Quit) => cx.defer(crate::editor_quit::continue_review),
+            _ => {}
+        }
+        cx.notify();
+    }
+    fn save(&mut self, as_new: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        if !as_new {
+            match self.document.save() {
+                Ok(()) => self.completed_save(window, cx),
+                Err(error) => {
+                    self.notice = Some(error.to_string());
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        let path = self.document.path.clone();
+        let picker = cx.prompt_for_new_path(
+            path.parent().unwrap_or(Path::new("/")),
+            path.file_name().and_then(|s| s.to_str()),
+        );
+        self.saving = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = picker.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.saving = false;
+                match result {
+                    Ok(Ok(Some(path))) => match this.document.save_as(&path) {
+                        Ok(()) => this.completed_save(window, cx),
+                        Err(error) => this.notice = Some(error.to_string()),
+                    },
+                    Ok(Ok(None)) => {}
+                    Ok(Err(error)) => this.notice = Some(error.to_string()),
+                    Err(_) => this.notice = Some("The save dialog closed unexpectedly.".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        match Document::open(&self.document.path) {
+            Ok(document) => {
+                self.document = document;
+                self.top = 0;
+                self.left = px(0.);
+                self.reveal = true;
+                self.notice = None;
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+        self.pending = None;
+        cx.notify();
+    }
+    fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        if self.pending.is_some()
+            && !matches!(
+                command,
+                Command::Save | Command::SaveAs | Command::Cancel | Command::Discard
+            )
+        {
+            return;
+        }
+        match command {
+            Command::Save => {
+                self.save(false, window, cx);
+                return;
+            }
+            Command::SaveAs => {
+                self.save(true, window, cx);
+                return;
+            }
+            Command::Find => {
+                self.find = !self.find;
+                if self.find {
+                    self.query
+                        .update(cx, |query, cx| query.activate(window, cx));
+                } else {
+                    self.focus.focus(window);
+                }
+            }
+            Command::Next => {
+                let query = self.query.read(cx).value().to_owned();
+                if !self.document.buffer.find_next(&query) {
+                    self.notice = Some("No match".into());
+                } else {
+                    self.notice = None;
+                }
+                self.reveal = true;
+            }
+            Command::Replace => {
+                let query = self.query.read(cx).value().to_owned();
+                let replacement = self.replacement.read(cx).value().to_owned();
+                let buffer = &mut self.document.buffer;
+                let selection = buffer.text.selection();
+                if !query.is_empty() && buffer.text.value[selection] == query {
+                    buffer.replace(None, &replacement);
+                }
+                buffer.find_next(&query);
+                self.reveal = true;
+            }
+            Command::ReplaceAll => {
+                let query = self.query.read(cx).value().to_owned();
+                if !query.is_empty() {
+                    let replacement = self.replacement.read(cx).value().to_owned();
+                    let buffer = &mut self.document.buffer;
+                    let count = buffer.text.value.matches(&query).count();
+                    let value = buffer.text.value.replace(&query, &replacement);
+                    if value.len() > explorer::editor::MAX_BYTES {
+                        self.notice = Some("Replacement would exceed the 16 MB limit.".into());
+                    } else {
+                        buffer.replace(Some(0..buffer.text.value.len()), &value);
+                        self.notice = Some(format!("Replaced {count} matches"));
+                        self.reveal = true;
+                    }
+                }
+            }
+            Command::Undo => {
+                self.document.buffer.undo();
+                self.reveal = true;
+            }
+            Command::Redo => {
+                self.document.buffer.redo();
+                self.reveal = true;
+            }
+            Command::Wrap => {
+                self.wrap = !self.wrap;
+                self.left = px(0.);
+                self.reveal = true;
+            }
+            Command::Smaller => self.font_size = (self.font_size - 1.).max(9.),
+            Command::Larger => self.font_size = (self.font_size + 1.).min(30.),
+            Command::Reload => {
+                if self.document.dirty() {
+                    self.pending = Some(Pending::Reload);
+                } else {
+                    self.reload(cx);
+                }
+            }
+            Command::Close => {
+                if self.document.dirty() {
+                    self.pending = Some(Pending::Close);
+                } else {
+                    window.remove_window();
+                }
+            }
+            Command::Quit => {
+                cx.quit();
+            }
+            Command::Cancel => {
+                let quit = self.pending == Some(Pending::Quit);
+                self.pending = None;
+                if quit {
+                    crate::editor_quit::cancel_review();
+                }
+            }
+            Command::Discard => match self.pending.take() {
+                Some(Pending::Close) => window.remove_window(),
+                Some(Pending::Quit) => {
+                    crate::editor_quit::discard_and_continue(window.window_handle(), cx);
+                }
+                Some(Pending::Reload) => self.reload(cx),
+                None => {}
+            },
+        }
+        cx.notify();
+    }
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            cx.stop_propagation();
+            return;
+        }
+        let key = &e.keystroke;
+        let modifiers = key.modifiers;
+        if modifiers.platform {
+            let command = match key.key.as_str() {
+                "s" => Some(if modifiers.shift {
+                    Command::SaveAs
+                } else {
+                    Command::Save
+                }),
+                "f" => Some(Command::Find),
+                "g" => Some(Command::Next),
+                "w" => Some(Command::Close),
+                "q" => Some(Command::Quit),
+                "z" => Some(if modifiers.shift {
+                    Command::Redo
+                } else {
+                    Command::Undo
+                }),
+                "=" | "+" => Some(Command::Larger),
+                "-" => Some(Command::Smaller),
+                _ => None,
+            };
+            if let Some(command) = command {
+                self.command(command, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if self.pending.is_some() {
+            if key.key == "escape" {
+                self.command(Command::Cancel, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if !self.focus.is_focused(window) {
+            return;
+        }
+        let buffer = &mut self.document.buffer;
+        if modifiers.platform {
+            match key.key.as_str() {
+                "a" => buffer.text.select_all(),
+                "c" | "x" => {
+                    let range = buffer.text.selection();
+                    if !range.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            buffer.text.value[range].to_owned(),
+                        ));
+                        if key.key == "x" {
+                            buffer.replace(None, "");
+                        }
+                    }
+                }
+                "v" => {
+                    if let Some(value) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        buffer.replace(None, &value);
+                    }
+                }
+                "left" => {
+                    buffer.text.cursor = buffer.line_range().start;
+                    if !modifiers.shift {
+                        buffer.text.anchor = buffer.text.cursor;
+                    }
+                }
+                "right" => {
+                    buffer.text.cursor = buffer.line_range().end;
+                    if !modifiers.shift {
+                        buffer.text.anchor = buffer.text.cursor;
+                    }
+                }
+                "up" => {
+                    buffer.text.cursor = 0;
+                    if !modifiers.shift {
+                        buffer.text.anchor = 0;
+                    }
+                }
+                "down" => {
+                    buffer.text.cursor = buffer.text.value.len();
+                    if !modifiers.shift {
+                        buffer.text.anchor = buffer.text.cursor;
+                    }
+                }
+                _ => return,
+            }
+        } else {
+            match key.key.as_str() {
+                "enter" => buffer.newline(self.document.newline),
+                "tab" => buffer.replace(None, "    "),
+                "backspace" => buffer.delete(true),
+                "delete" => buffer.delete(false),
+                "left" => buffer.move_horizontal(false, modifiers.shift),
+                "right" => buffer.move_horizontal(true, modifiers.shift),
+                "up" => buffer.move_vertical(false, modifiers.shift),
+                "down" => buffer.move_vertical(true, modifiers.shift),
+                "home" => {
+                    buffer.text.cursor = buffer.line_range().start;
+                    if !modifiers.shift {
+                        buffer.text.anchor = buffer.text.cursor;
+                    }
+                }
+                "end" => {
+                    buffer.text.cursor = buffer.line_range().end;
+                    if !modifiers.shift {
+                        buffer.text.anchor = buffer.text.cursor;
+                    }
+                }
+                "pageup" => {
+                    for _ in 0..self.viewport {
+                        buffer.move_vertical(false, modifiers.shift);
+                    }
+                }
+                "pagedown" => {
+                    for _ in 0..self.viewport {
+                        buffer.move_vertical(true, modifiers.shift);
+                    }
+                }
+                "escape" => {
+                    self.find = false;
+                    self.focus.focus(window);
+                }
+                _ => return,
+            }
+        }
+        self.changed(cx);
+        cx.stop_propagation();
+    }
+    fn index(&self, position: Point<Pixels>) -> usize {
+        let Some(bounds) = self.bounds else {
+            return 0;
+        };
+        let height = px(self.font_size + 8.);
+        let local = ((position.y - bounds.top()) / height).floor().max(0.) as usize;
+        let Some(row) = self
+            .layout
+            .get(local.min(self.layout.len().saturating_sub(1)))
+        else {
+            return self.document.buffer.text.value.len();
+        };
+        row.row.range.start
+            + row
+                .line
+                .closest_index_for_x(position.x - bounds.left() - px(64.) + self.left)
+    }
+    fn button(
+        &self,
+        title: &'static str,
+        command: Command,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(title)
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(0xe9edf4))
+            .text_size(px(12.))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0xdce5f5)))
+            .child(title)
+            .on_click(cx.listener(move |this, _, window, cx| this.command(command, window, cx)))
+    }
+}
+impl Focusable for CodeEditor {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+impl EntityInputHandler for CodeEditor {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let text = &self.document.buffer.text;
+        let range = text.from_utf16(range);
+        *adjusted = Some(text.to_utf16(range.clone()));
+        Some(text.value[range].to_owned())
+    }
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let text = &self.document.buffer.text;
+        Some(UTF16Selection {
+            range: text.to_utf16(text.selection()),
+            reversed: text.cursor < text.anchor,
+        })
+    }
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        let text = &self.document.buffer.text;
+        text.marked.clone().map(|r| text.to_utf16(r))
+    }
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.document.buffer.text.marked = None;
+        cx.notify();
+    }
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        value: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending.is_some() || self.saving {
+            return;
+        }
+        let range = range.map(|r| self.document.buffer.text.from_utf16(r));
+        self.document.buffer.replace(range, value);
+        self.changed(cx);
+    }
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        value: &str,
+        selected: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending.is_some() || self.saving {
+            return;
+        }
+        let buffer = &mut self.document.buffer;
+        let range = range
+            .map(|r| buffer.text.from_utf16(r))
+            .or(buffer.text.marked.clone())
+            .unwrap_or_else(|| buffer.text.selection());
+        let start = range.start;
+        buffer.replace(Some(range), value);
+        buffer.text.marked = (!value.is_empty()).then_some(start..start + value.len());
+        if let Some(selected) = selected {
+            let fragment = Text::new(value);
+            buffer.text.anchor = start + fragment.utf8(selected.start);
+            buffer.text.cursor = start + fragment.utf8(selected.end);
+        }
+        self.changed(cx);
+    }
+    fn bounds_for_range(
+        &mut self,
+        range: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let bounds = self.bounds?;
+        let range = self.document.buffer.text.from_utf16(range);
+        let row = self
+            .layout
+            .iter()
+            .find(|row| row.row.range.contains(&range.start) || row.row.range.end == range.start)?;
+        let x = row.line.x_for_index(range.start - row.row.range.start);
+        Some(Bounds::new(
+            point(
+                bounds.left() + px(64.) + x - self.left,
+                bounds.top() + row.y,
+            ),
+            size(px(2.), px(self.font_size + 8.)),
+        ))
+    }
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.document.buffer.text.utf16(self.index(point)))
+    }
+}
+impl Render for CodeEditor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_window_title(&format!(
+            "{}{} — Text editor · Explorer",
+            if self.document.dirty() { "● " } else { "" },
+            self.document
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        ));
+        let text = &self.document.buffer.text;
+        let line = text.value[..text.cursor]
+            .chars()
+            .filter(|c| *c == '\n')
+            .count()
+            + 1;
+        let column = text.value[self.document.buffer.line_range().start..text.cursor]
+            .chars()
+            .count()
+            + 1;
+        let ending = match self.document.newline {
+            "\r\n" => "CRLF",
+            "\r" => "CR",
+            _ => "LF",
+        };
+        let status = format!(
+            "Ln {line}, Col {column}  ·  {}  ·  {ending}  ·  {}{}",
+            self.document.encoding.label(),
+            self.document.path.display(),
+            if self.saving { "  ·  Saving…" } else { "" }
+        );
+        let entity = cx.entity();
+        let painter = entity.clone();
+        let focused = self.focus.is_focused(window);
+        div()
+            .id("code-editor")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(0xffffff))
+            .text_color(rgb(0x253047))
+            .font_family("Menlo")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .on_action(cx.listener(|this, _: &crate::Quit, window, cx| {
+                this.command(Command::Quit, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::CopyFiles, window, cx| {
+                let input = [this.query.clone(), this.replacement.clone()]
+                    .into_iter()
+                    .find(|input| input.read(cx).focus.is_focused(window));
+                let value = if let Some(input) = input {
+                    let text = &input.read(cx).text;
+                    text.value[text.selection()].to_owned()
+                } else {
+                    let text = &this.document.buffer.text;
+                    text.value[text.selection()].to_owned()
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(value));
+            }))
+            .on_action(cx.listener(|this, _: &crate::PasteFiles, window, cx| {
+                if this.pending.is_none() && !this.saving {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                        let input = [this.query.clone(), this.replacement.clone()]
+                            .into_iter()
+                            .find(|input| input.read(cx).focus.is_focused(window));
+                        if let Some(input) = input {
+                            input.update(cx, |input, cx| {
+                                input.text.replace(None, &text);
+                                cx.notify();
+                            });
+                        } else {
+                            this.document.buffer.replace(None, &text);
+                            this.changed(cx);
+                        }
+                    }
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::UndoFiles, window, cx| {
+                if this.focus.is_focused(window) {
+                    this.command(Command::Undo, window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(0xf5f7fb))
+                    .border_b_1()
+                    .border_color(rgb(0xe1e6ef))
+                    .child(self.button("Save", Command::Save, cx))
+                    .child(self.button("Save As…", Command::SaveAs, cx))
+                    .child(self.button("Find / Replace", Command::Find, cx))
+                    .child(self.button("Undo", Command::Undo, cx))
+                    .child(self.button("Redo", Command::Redo, cx))
+                    .child(self.button(
+                        if self.wrap { "Wrap: On" } else { "Wrap: Off" },
+                        Command::Wrap,
+                        cx,
+                    ))
+                    .child(self.button("Reload", Command::Reload, cx))
+                    .child(self.button("A−", Command::Smaller, cx))
+                    .child(self.button("A+", Command::Larger, cx)),
+            )
+            .when(self.find, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .bg(rgb(0xf5f7fb))
+                        .child(div().w(px(230.)).child(self.query.clone()))
+                        .child(self.button("Next", Command::Next, cx))
+                        .child(div().w(px(230.)).child(self.replacement.clone()))
+                        .child(self.button("Replace", Command::Replace, cx))
+                        .child(self.button("Replace All", Command::ReplaceAll, cx)),
+                )
+            })
+            .when_some(self.notice.clone(), |d, notice| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .text_size(px(12.))
+                        .bg(rgb(0xfff3d9))
+                        .child(notice),
+                )
+            })
+            .when_some(self.pending, |d, pending| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .p_3()
+                        .bg(rgb(0xffe8bf))
+                        .text_size(px(13.))
+                        .child(if pending == Pending::Reload {
+                            "Discard unsaved changes and reload?"
+                        } else {
+                            "Save changes before closing?"
+                        })
+                        .when(pending != Pending::Reload, |d| {
+                            d.child(self.button("Save changes", Command::Save, cx))
+                                .child(self.button("Save copy…", Command::SaveAs, cx))
+                        })
+                        .child(self.button(
+                            if pending == Pending::Reload {
+                                "Discard and reload"
+                            } else {
+                                "Discard changes"
+                            },
+                            Command::Discard,
+                            cx,
+                        ))
+                        .child(self.button("Cancel", Command::Cancel, cx)),
+                )
+            })
+            .child(
+                div()
+                    .id("editor-surface")
+                    .debug_selector(|| "editor-surface".to_owned())
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .cursor(CursorStyle::IBeam)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                            if this.pending.is_some() || this.saving {
+                                return;
+                            }
+                            this.focus.focus(window);
+                            let index = this.document.buffer.text.boundary(this.index(e.position));
+                            this.document.buffer.text.cursor = index;
+                            if !e.modifiers.shift {
+                                this.document.buffer.text.anchor = index;
+                            }
+                            if e.click_count >= 2 {
+                                let value = &this.document.buffer.text.value;
+                                let start = value[..index]
+                                    .char_indices()
+                                    .rev()
+                                    .take_while(|(_, c)| c.is_alphanumeric() || *c == '_')
+                                    .last()
+                                    .map_or(index, |(i, _)| i);
+                                let end = value[index..]
+                                    .char_indices()
+                                    .take_while(|(_, c)| c.is_alphanumeric() || *c == '_')
+                                    .last()
+                                    .map_or(index, |(i, c)| index + i + c.len_utf8());
+                                this.document.buffer.text.anchor = start;
+                                this.document.buffer.text.cursor = end;
+                            }
+                            this.dragging = true;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                        if this.dragging {
+                            this.document.buffer.text.cursor =
+                                this.document.buffer.text.boundary(this.index(e.position));
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.dragging = false),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.dragging = false),
+                    )
+                    .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
+                        let delta = e.delta.pixel_delta(px(this.font_size + 8.));
+                        let accumulated =
+                            this.wheel_remainder - f32::from(delta.y) / (this.font_size + 8.);
+                        let count = accumulated.trunc() as isize;
+                        this.wheel_remainder = accumulated - count as f32;
+                        this.top = this.top.saturating_add_signed(count);
+                        this.left = (this.left - delta.x).max(px(0.));
+                        this.reveal = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(
+                        canvas(
+                            move |bounds, window, cx| {
+                                let editor = entity.read(cx);
+                                let height = px(editor.font_size + 8.);
+                                let count = (bounds.size.height / height).ceil().max(1.) as usize;
+                                let columns = editor.wrap.then(|| {
+                                    (f32::from(bounds.size.width - px(76.))
+                                        / (editor.font_size * 0.62))
+                                        .floor()
+                                        .max(1.) as usize
+                                });
+                                let rows = rows(&editor.document.buffer.text.value, columns);
+                                let cursor = editor.document.buffer.text.cursor;
+                                let mut top = editor.top.min(rows.len().saturating_sub(count));
+                                if editor.reveal {
+                                    if let Some(index) = rows.iter().position(|row| {
+                                        cursor >= row.range.start && cursor <= row.range.end
+                                    }) {
+                                        if index < top {
+                                            top = index;
+                                        } else if index >= top + count {
+                                            top = index + 1 - count;
+                                        }
+                                    }
+                                }
+                                let style = window.text_style();
+                                let mut painted = Vec::new();
+                                let mut left = if editor.wrap { px(0.) } else { editor.left };
+                                for (index, row) in
+                                    rows.into_iter().skip(top).take(count + 1).enumerate()
+                                {
+                                    let source =
+                                        &editor.document.buffer.text.value[row.range.clone()];
+                                    let text: SharedString = source.to_owned().into();
+                                    let runs = syntax_runs(
+                                        source,
+                                        style.font(),
+                                        editor
+                                            .document
+                                            .path
+                                            .extension()
+                                            .and_then(|e| e.to_str())
+                                            .unwrap_or(""),
+                                    );
+                                    let line = window.text_system().shape_line(
+                                        text,
+                                        px(editor.font_size),
+                                        &runs,
+                                        None,
+                                    );
+                                    if editor.reveal
+                                        && cursor >= row.range.start
+                                        && cursor <= row.range.end
+                                        && !editor.wrap
+                                    {
+                                        let x = line.x_for_index(cursor - row.range.start);
+                                        let width = (bounds.size.width - px(84.)).max(px(1.));
+                                        if x < left {
+                                            left = x;
+                                        } else if x > left + width {
+                                            left = x - width;
+                                        }
+                                    }
+                                    painted.push(PaintedRow {
+                                        row,
+                                        line,
+                                        y: height * index as f32,
+                                    });
+                                }
+                                (painted, top, left, count, height)
+                            },
+                            move |bounds, (painted, top, left, count, height), window, cx| {
+                                let editor = painter.read(cx);
+                                let focus = editor.focus.clone();
+                                let selection = editor.document.buffer.text.selection();
+                                let cursor = editor.document.buffer.text.cursor;
+                                let marked = editor.document.buffer.text.marked.clone();
+                                window.handle_input(
+                                    &focus,
+                                    ElementInputHandler::new(bounds, painter.clone()),
+                                    cx,
+                                );
+                                window.paint_quad(fill(
+                                    Bounds::new(bounds.origin, size(px(54.), bounds.size.height)),
+                                    rgb(0xf5f7fb),
+                                ));
+                                for row in &painted {
+                                    let origin =
+                                        point(bounds.left() + px(64.) - left, bounds.top() + row.y);
+                                    if row.row.first {
+                                        let label: SharedString = row.row.line.to_string().into();
+                                        let run = TextRun {
+                                            len: label.len(),
+                                            font: window.text_style().font(),
+                                            color: rgb(0x8c96a9).into(),
+                                            background_color: None,
+                                            underline: None,
+                                            strikethrough: None,
+                                        };
+                                        let number = window.text_system().shape_line(
+                                            label,
+                                            px(11.),
+                                            &[run],
+                                            None,
+                                        );
+                                        let _ = number.paint(
+                                            point(bounds.left() + px(45.) - number.width, origin.y),
+                                            height,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    window.with_content_mask(
+                                        Some(ContentMask {
+                                            bounds: Bounds::new(
+                                                point(bounds.left() + px(54.), bounds.top()),
+                                                size(
+                                                    (bounds.size.width - px(54.)).max(px(0.)),
+                                                    bounds.size.height,
+                                                ),
+                                            ),
+                                        }),
+                                        |window| {
+                                            let start = selection.start.max(row.row.range.start);
+                                            let end = selection.end.min(row.row.range.end);
+                                            if start <= end
+                                                && !selection.is_empty()
+                                                && selection.start <= row.row.range.end
+                                                && selection.end >= row.row.range.start
+                                            {
+                                                let a = row
+                                                    .line
+                                                    .x_for_index(start - row.row.range.start);
+                                                let b =
+                                                    row.line.x_for_index(end - row.row.range.start);
+                                                window.paint_quad(fill(
+                                                    Bounds::new(
+                                                        point(origin.x + a, origin.y),
+                                                        size((b - a).max(px(3.)), height),
+                                                    ),
+                                                    rgba(0x367cf84d),
+                                                ));
+                                            }
+                                            let _ = row.line.paint(origin, height, window, cx);
+                                            if focused
+                                                && selection.is_empty()
+                                                && cursor >= row.row.range.start
+                                                && cursor <= row.row.range.end
+                                            {
+                                                let x = row
+                                                    .line
+                                                    .x_for_index(cursor - row.row.range.start);
+                                                window.paint_quad(fill(
+                                                    Bounds::new(
+                                                        point(origin.x + x, origin.y + px(2.)),
+                                                        size(px(1.5), height - px(4.)),
+                                                    ),
+                                                    rgb(0x286ee8),
+                                                ));
+                                            }
+                                            if let Some(marked) = &marked {
+                                                let a = marked.start.max(row.row.range.start);
+                                                let b = marked.end.min(row.row.range.end);
+                                                if a < b {
+                                                    window.paint_quad(fill(
+                                                        Bounds::new(
+                                                            point(
+                                                                origin.x
+                                                                    + row.line.x_for_index(
+                                                                        a - row.row.range.start,
+                                                                    ),
+                                                                origin.y + height - px(2.),
+                                                            ),
+                                                            size(
+                                                                row.line.x_for_index(
+                                                                    b - row.row.range.start,
+                                                                ) - row.line.x_for_index(
+                                                                    a - row.row.range.start,
+                                                                ),
+                                                                px(1.),
+                                                            ),
+                                                        ),
+                                                        rgb(0x286ee8),
+                                                    ));
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
+                                painter.update(cx, |editor, _| {
+                                    editor.layout = painted;
+                                    editor.bounds = Some(bounds);
+                                    editor.top = top;
+                                    editor.left = left;
+                                    editor.viewport = count;
+                                    editor.reveal = false;
+                                });
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_size(px(11.))
+                    .bg(rgb(0xf5f7fb))
+                    .child(status),
+            )
+    }
+}
+fn syntax_runs(source: &str, font: Font, extension: &str) -> Vec<TextRun> {
+    let plain = matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "txt" | "text" | "log" | "csv" | "tsv" | "md" | "markdown"
+    );
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < source.len() {
+        let start = i;
+        let c = source[i..].chars().next().unwrap();
+        let mut color = 0x253047;
+        if !plain && (source[i..].starts_with("//") || c == '#') {
+            i = source.len();
+            color = 0x84906f;
+        } else if !plain && matches!(c, '\"' | '\'' | '`') {
+            i += c.len_utf8();
+            let mut escaped = false;
+            while i < source.len() {
+                let next = source[i..].chars().next().unwrap();
+                i += next.len_utf8();
+                if next == c && !escaped {
+                    break;
+                }
+                escaped = next == '\\' && !escaped;
+            }
+            color = 0xa34537;
+        } else if !plain && (c.is_alphanumeric() || c == '_') {
+            i += c.len_utf8();
+            while i < source.len() {
+                let next = source[i..].chars().next().unwrap();
+                if !(next.is_alphanumeric() || next == '_') {
+                    break;
+                }
+                i += next.len_utf8();
+            }
+            let token = &source[start..i];
+            if c.is_ascii_digit() {
+                color = 0x1b70ab;
+            } else if matches!(
+                token,
+                "fn" | "let"
+                    | "mut"
+                    | "pub"
+                    | "use"
+                    | "mod"
+                    | "impl"
+                    | "struct"
+                    | "enum"
+                    | "trait"
+                    | "match"
+                    | "self"
+                    | "Self"
+                    | "const"
+                    | "static"
+                    | "async"
+                    | "await"
+                    | "return"
+                    | "if"
+                    | "else"
+                    | "for"
+                    | "while"
+                    | "loop"
+                    | "break"
+                    | "continue"
+                    | "class"
+                    | "def"
+                    | "import"
+                    | "from"
+                    | "as"
+                    | "with"
+                    | "try"
+                    | "except"
+                    | "finally"
+                    | "in"
+                    | "is"
+                    | "not"
+                    | "and"
+                    | "or"
+                    | "True"
+                    | "False"
+                    | "None"
+                    | "function"
+                    | "var"
+                    | "new"
+                    | "this"
+                    | "export"
+                    | "default"
+                    | "extends"
+                    | "interface"
+                    | "type"
+                    | "public"
+                    | "private"
+                    | "void"
+                    | "int"
+                    | "float"
+                    | "double"
+                    | "bool"
+                    | "string"
+                    | "String"
+                    | "switch"
+                    | "case"
+                    | "throw"
+                    | "catch"
+                    | "package"
+                    | "func"
+                    | "true"
+                    | "false"
+                    | "null"
+                    | "nil"
+            ) {
+                color = 0x8550ac;
+            }
+        } else {
+            i += c.len_utf8();
+        }
+        runs.push(TextRun {
+            len: i - start,
+            font: font.clone(),
+            color: rgb(color).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    runs
+}
+pub fn review_quit(cx: &mut App, ignored: &[WindowId]) -> bool {
+    for handle in cx.windows() {
+        if ignored.contains(&handle.window_id()) {
+            continue;
+        }
+        if let Some(handle) = handle.downcast::<CodeEditor>() {
+            let dirty = handle
+                .read(cx)
+                .map(|editor| editor.document.dirty())
+                .unwrap_or(false);
+            if dirty {
+                let _ = handle.update(cx, |editor, window, cx| {
+                    editor.pending = Some(Pending::Quit);
+                    window.activate_window();
+                    cx.notify();
+                });
+                return false;
+            }
+        }
+    }
+    true
+}

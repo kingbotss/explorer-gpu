@@ -173,6 +173,7 @@ pub enum Action {
     Extract,
     Open,
     OpenExternal,
+    EditText,
     QuickLook,
     Reveal,
     Terminal,
@@ -734,7 +735,9 @@ impl Explorer {
         match Entry::read_for_open(entry.path.clone()) {
             Ok(current) if current.navigable() => self.navigate(current.path, cx),
             Ok(current) => {
-                let result = if let Some(kind) = explorer::media::kind(&current.path) {
+                let result = if explorer::editor::supports(&current.path) {
+                    crate::editor_window::open(&current.path, cx)
+                } else if let Some(kind) = explorer::media::kind(&current.path) {
                     native::open_media(&current.path, kind)
                 } else {
                     native::open(&current.path)
@@ -1531,6 +1534,12 @@ impl Explorer {
             Action::OpenExternal => {
                 for path in paths {
                     self.result(native::open(&path), cx);
+                }
+            }
+            Action::EditText => {
+                if !self.in_trash() && paths.len() == 1 {
+                    let result = crate::editor_window::open(&paths[0], cx);
+                    self.result(result, cx);
                 }
             }
             Action::Reveal => {
@@ -3027,6 +3036,19 @@ impl Explorer {
                             },
                         )
                         .when(
+                            !self.in_trash() && !e.directory && explorer::editor::supports(&e.path),
+                            |d| {
+                                d.child(div().mt_3().child(self.button(
+                                    Action::EditText,
+                                    "Open editor",
+                                    "file",
+                                    false,
+                                    true,
+                                    cx,
+                                )))
+                            },
+                        )
+                        .when(
                             !e.directory && !image && explorer::media::kind(&e.path).is_none(),
                             |d| {
                                 d.child(
@@ -3235,6 +3257,13 @@ impl Explorer {
             ],
             MenuKind::Selection => vec![
                 (Action::Open, "Open", "folder", "↵", n > 0),
+                (
+                    Action::EditText,
+                    "Edit as text",
+                    "file",
+                    "",
+                    n == 1 && !self.selected_entries()[0].directory,
+                ),
                 (
                     Action::OpenExternal,
                     "Open externally",

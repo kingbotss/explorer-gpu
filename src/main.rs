@@ -1,4 +1,6 @@
 mod app;
+mod editor_quit;
+mod editor_window;
 mod icons;
 mod input;
 mod jobs;
@@ -21,6 +23,9 @@ fn main() {
     Application::new()
         .with_assets(icons::Assets)
         .run(|cx: &mut App| {
+            if let Err(error) = editor_quit::install(cx) {
+                eprintln!("{error}");
+            }
             cx.on_window_closed(|cx| {
                 native::set_main_window_count(cx.windows().len());
                 if cx.windows().is_empty() && native::viewer_count() == 0 {

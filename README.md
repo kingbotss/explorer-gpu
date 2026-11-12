@@ -2,11 +2,11 @@
 
 A native Rust + GPUI file manager with a Windows 11 Explorer-style interface: neutral surfaces, compact tabs and command bar, yellow folder icons, a navigation tree, details/grid views, and an optional preview pane. GPUI renders the interface directly; there is no browser or webview.
 
-**Version 0.4.0 built.** The application passes the compiler check, builds in release mode, and passes all 126 automated tests: 68 core, 5 worker, 16 native-operation, and 37 rendered GPUI regressions. The signed app is at `dist/Explorer.app`, with a verified drag-to-install image at `dist/Explorer-0.4.0-macOS.dmg`. This update fixes cancellation cleanup, inaccessible-destination retries, cleanup of read-only partial copies, selection anchors after sorting/refresh, and cut-paste retry state. It adds Trash restore, Restore to…, permanent deletion, and Empty Trash with confirmation. Full Windows Explorer/Finder feature parity is not claimed.
+**Version 0.5.0 built.** Compiler checks, the release build, and all 143 automated tests pass: 81 core, 5 worker, 16 native-operation, and 41 rendered GPUI tests. Adds a text/code editor implemented in Rust and GPUI, opening supported files in separate windows. The editor includes multiline Unicode input, undo/redo, line numbers, basic syntax colors, find/replace, line wrapping, Save/Save As, reload, and unsaved-change decisions. The signed app is `dist/Explorer.app`, and the verified drag-to-install image is `dist/Explorer-0.5.0-macOS.dmg`. The existing file-manager and Trash features remain available. Full Windows Explorer/Finder feature parity is not claimed.
 
 ## Run
 
-Version 0.4.0 shows the user's Trash and accessible Trash folders on mounted volumes in the Trash sidebar location. Folder-size recalculation remains in Properties; selection still calculates automatically. Folder presses pair using at least 500 ms, or the system interval if longer. A bounded input log records the configured/effective intervals, actual event counts, and activation decisions. Quit the running copy and reopen the updated app; the title bar and About Explorer show the version.
+Version 0.5.0 shows the user's Trash and accessible Trash folders on mounted volumes in the Trash sidebar location. Folder-size recalculation remains in Properties; selection still calculates automatically. Folder presses pair using at least 500 ms, or the system interval if longer. A bounded input log records the configured/effective intervals, actual event counts, and activation decisions. Quit the running copy and reopen the updated app; the title bar and About Explorer show the version.
 
 Requires macOS 12+, a recent stable Rust toolchain (edition 2024), Xcode command-line tools, and internet access for the first dependency download. GPUI is pinned to 0.2.2 with its `runtime_shaders` feature: macOS compiles the embedded Metal shaders at launch, so the separate Xcode Metal compiler download is not required.
 
@@ -67,6 +67,16 @@ Open the versioned DMG generated in `dist/` and drag Explorer onto Applications.
 
 Existing destinations are never silently overwritten or merged. Paste collisions get a `copy` suffix. Rename conflicts are reported. Copies preserve ordinary file permissions and modification times; ACLs, extended attributes, resource forks, hard-link relationships, APFS clones, and sparse allocation are not yet preserved by the copy engine. ZIP compression uses macOS metadata-aware `ditto`.
 
+## Text and code editor
+
+Double-click or press Enter on `.txt`, `.json`, HTML, CSS, JavaScript/TypeScript, Rust, Python, Markdown, configuration files, and other supported source formats. Extensionless files such as Makefile, Dockerfile, README, and common dotfiles also open in the editor. A symlink uses its target's type and edits the target without replacing the symlink. Reopening a file brings its existing editor window forward. Use **Edit as text** in the selection context menu for other regular files, including SVG.
+
+The editor UI, editing model, encoding support, and save logic are Rust. GPUI handles windows, rendering, keyboard/mouse dispatch, IME, clipboard access, and the system Save As picker. A small Rust AppKit delegate hook defers application termination while unsaved editor windows are reviewed, including Quit from a media viewer or the Dock. No Swift, native text view, or webview is added.
+
+Use Command S to save, Shift Command S for Save As, Command F for find/replace, Command G for the next match, Command Z / Shift Command Z for undo/redo, and Command W to close the editor. Return follows the original line ending and current indentation; Tab inserts four spaces. Find is case sensitive. The toolbar exposes wrapping, font size, reload, and editing controls. Dirty documents show a dot in the title. Closing or quitting offers Save, Save copy, Discard, or Cancel; reloading modified text requires a discard decision. A save failure leaves the edits available.
+
+UTF-8, UTF-8 with BOM, and BOM-marked UTF-16 LE/BE are supported. Existing encoding, BOM, and untouched line endings are preserved. Binary data, malformed encodings, UTF-32, and files larger than 16 MB report an error. Saving stages the complete content privately before atomic replacement, retains file permissions, ACLs and extended attributes, and checks for external content/identity changes before publishing. Read-only files require Save As. Save As creates a new file and refuses to overwrite another existing file; choose a new name to keep a copy. External-edit detection is checked immediately before replacement and is not a transactional lock against concurrent writers. Lines longer than 4,096 Unicode scalars are visually split even with wrapping off. Syntax coloring is lexical rather than language-server analysis; there is no code execution, autocomplete, or compiler integration.
+
 ## Keyboard shortcuts
 
 | Action | Shortcut |
@@ -92,7 +102,7 @@ Run the core and native operation tests without downloading any crates:
 ./scripts/test-offline.sh
 ```
 
-The core, worker, and native tests create isolated temporary directories. They cover exclusive creation/copy/move/rename, cancellation and concurrent destination replacement, read-only cleanup, inaccessible destinations, descendant-copy rejection, symlink preservation and loops, search, natural sorting, Unicode text and settings, partial/cancelled cut batches, undo conflicts and identity checks, Trash restore/history, restore collisions, permanent deletion limited to selected test items, real ZIP compression, media classification, and valid/invalid image and PDF decoding. They never delete from the user's real Trash. Live native Trash, clipboard, Quick Look, and media controls require interactive validation. To keep test output outside the project, set `EXPLORER_TEST_OUTPUT_DIR` to a temporary directory when running the offline script.
+The core, worker, and native tests create isolated temporary directories. They cover exclusive creation/copy/move/rename, cancellation and concurrent destination replacement, read-only cleanup, inaccessible destinations, descendant-copy rejection, symlink preservation and loops, search, natural sorting, Unicode text and settings, partial/cancelled cut batches, undo conflicts and identity checks, Trash restore/history, restore collisions, permanent deletion limited to selected test items, real ZIP compression, media classification, valid/invalid image and PDF decoding, text encodings, multiline Unicode edits/undo, CRLF navigation, line wrapping, external save conflicts, symlink editing, exclusive Save As, read-only files, permissions, and macOS extended attributes. They never delete from the user's real Trash. Live native Trash, clipboard, Quick Look, and media controls require interactive validation. To keep test output outside the project, set `EXPLORER_TEST_OUTPUT_DIR` to a temporary directory when running the offline script.
 
 With dependency access, also run:
 
@@ -110,9 +120,9 @@ The rendered-row regression tests exercise real GPUI layout and event dispatch w
 ./scripts/test-ui.sh --offline
 ```
 
-These tests reproduce the old Fn-flag failure and cover list/grid activation, native/synthetic click counts, interrupted releases, press pairs without click completions, icon-to-label movement, single-click selection, already-selected and multiply-selected folders, selection modifiers, Enter, folder symlinks, pointer jitter, Terminal availability/target selection, asynchronous folder measurement, size sorting, cancellation/stale results, and New/Sort/View menu actions. The ordinary test command uses unmodified GPUI test support. Offline preparation uses the cached GPUI source and replaces only diagnostic backtraces with `std::backtrace`, while disabling unused Git utilities; input, layout, rendering, and application code are unchanged. Offline adapters stay under ignored `target/` and are never linked into the app. Tests do not write the user's saved preferences or input log.
+These tests reproduce the old Fn-flag failure and cover list/grid activation, native/synthetic click counts, interrupted releases, press pairs without click completions, icon-to-label movement, single-click selection, already-selected and multiply-selected folders, selection modifiers, Enter, folder symlinks, pointer jitter, Terminal availability/target selection, asynchronous folder measurement, size sorting, cancellation/stale results, New/Sort/View menu actions, and editor typing, cursor placement, Unicode undo/redo, saving, find/replace, external-edit errors, and unsaved-close cancellation. The ordinary test command uses unmodified GPUI test support. Offline preparation uses the cached GPUI source and replaces only diagnostic backtraces with `std::backtrace`, while disabling unused Git utilities; input, layout, rendering, and application code are unchanged. Offline adapters stay under ignored `target/` and are never linked into the app. Tests do not write the user's saved preferences or input log.
 
-Before a release, manually validate the window on macOS: tabs/history, multi-selection, internal and Finder file drops, clipboard interoperability, IME, previews, permission-denied folders, native Trash/undo, large transfers/cancellation, image zoom/navigation, video playback/seek/loop/full screen, PDF search/unlock/text copy, and window closure during an operation. These interactive checks are outstanding.
+Before a release, manually validate the window on macOS: tabs/history, multi-selection, internal and Finder file drops, clipboard interoperability, IME, previews, permission-denied folders, native Trash/undo, large transfers/cancellation, image zoom/navigation, video playback/seek/loop/full screen, PDF search/unlock/text copy, and window closure during an operation. These interactive checks are outstanding. The new editor also needs interactive macOS validation for IME composition, the system Save As picker, window controls, and application-quit decisions across multiple editor/media windows.
 
 ## Current limits
 
@@ -134,6 +144,7 @@ For the ongoing double-click investigation, `~/Library/Application Support/Explo
 - `src/trash.rs`: scoped restore/permanent deletion, mounted-volume Trash listing, and persistent original-location history.
 - `src/native.rs`, `native/macos.m`: macOS integrations and file clipboard bridge.
 - `src/media.rs`, `native/media.m`: media classification and native image, AVKit video, and PDFKit viewer windows.
+- `src/editor.rs`, `src/editor_window.rs`, `src/editor_quit.rs`: Rust text/code classification, strict encodings, multiline editing/undo, atomic saves, GPUI editor windows, and unsaved-quit review.
 - `src/session.rs`: bounded, atomic preferences storage, including non-UTF-8 paths.
 - `src/icons.rs`: embedded SVG icon assets.
 - `tests/operations.rs`: native filesystem integration tests.

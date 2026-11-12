@@ -40,6 +40,7 @@ path="../../tests/gpui/harness.rs"
 gpui={version="=0.2.2",features=["runtime_shaders","test-support"]}
 explorer={path="../.."}
 anyhow="1"
+objc="0.2"
 [patch.crates-io]
 gpui={path="gpui"}
 backtrace={path="backtrace"}

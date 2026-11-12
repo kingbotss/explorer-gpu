@@ -52,13 +52,15 @@ impl Text {
         n
     }
     pub fn replace(&mut self, range: Option<Range<usize>>, value: &str) {
+        self.replace_multiline(range, &value.replace(['\r', '\n'], " "));
+    }
+    pub fn replace_multiline(&mut self, range: Option<Range<usize>>, value: &str) {
         let r = range
             .or(self.marked.take())
             .unwrap_or_else(|| self.selection());
         let start = self.boundary(r.start);
         let end = self.boundary(r.end.max(start));
-        let value = value.replace(['\r', '\n'], " ");
-        self.value.replace_range(start..end, &value);
+        self.value.replace_range(start..end, value);
         self.cursor = start + value.len();
         self.anchor = self.cursor;
         self.marked = None;

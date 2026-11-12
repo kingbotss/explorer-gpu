@@ -13,6 +13,15 @@ actions!(
         RefreshFiles
     ]
 );
+#[path = "../../src/editor_quit.rs"]
+mod editor_quit;
+mod editor_window {
+    include!("../../src/editor_window.rs");
+    #[cfg(test)]
+    mod regression {
+        include!("editor.rs");
+    }
+}
 #[path = "../../src/icons.rs"]
 mod icons;
 #[path = "../../src/input.rs"]

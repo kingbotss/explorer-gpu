@@ -33,17 +33,188 @@ impl Fixture {
         })
     }
     fn scroll(&mut self, delta: gpui::ScrollDelta) {
+        self.scroll_with_modifiers(delta, gpui::Modifiers::default());
+    }
+    fn scroll_with_modifiers(&mut self, delta: gpui::ScrollDelta, modifiers: gpui::Modifiers) {
         let bounds = self.visual.debug_bounds("editor-surface").unwrap();
         let position = point(bounds.left() + px(100.), bounds.top() + px(100.));
-        self.visual
-            .simulate_mouse_move(position, None, gpui::Modifiers::default());
+        self.visual.simulate_mouse_move(position, None, modifiers);
         self.visual.simulate_event(gpui::ScrollWheelEvent {
             position,
             delta,
+            modifiers,
             ..Default::default()
         });
         self.visual.run_until_parked();
     }
+}
+#[gpui::test]
+fn horizontal_trackpad_scroll_is_precise_and_does_not_change_document(cx: &mut TestAppContext) {
+    let text = "abcdef🌍".repeat(100);
+    let mut f = Fixture::new(cx, &text);
+    f.scroll(gpui::ScrollDelta::Pixels(point(px(-4.), px(0.))));
+    f.view.read_with(&f.visual, |editor, _| {
+        assert_eq!(editor.left, px(4.));
+        assert_eq!(editor.scroll_y, px(0.));
+        assert_eq!(editor.document.buffer.text.cursor, 0);
+        assert!(!editor.document.dirty());
+    });
+    assert_eq!(f.value(), text);
+}
+#[gpui::test]
+fn shift_wheel_scrolls_sideways_without_vertical_drift(cx: &mut TestAppContext) {
+    let text = (0..200)
+        .map(|_| format!("{}\n", "long text ".repeat(100)))
+        .collect::<String>();
+    let mut f = Fixture::new(cx, &text);
+    f.scroll_with_modifiers(
+        gpui::ScrollDelta::Lines(point(0., -4.)),
+        gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    f.view.read_with(&f.visual, |editor, _| {
+        assert!(editor.left > px(0.));
+        assert_eq!(editor.scroll_y, px(0.));
+    });
+}
+#[gpui::test]
+fn horizontal_scrolling_clamps_at_real_text_end_and_short_files_do_not_pan(
+    cx: &mut TestAppContext,
+) {
+    let mut f = Fixture::new(cx, &"abcdef🌍".repeat(100));
+    f.scroll(gpui::ScrollDelta::Pixels(point(px(-100_000.), px(0.))));
+    f.view.read_with(&f.visual, |editor, _| {
+        let bar =
+            super::horizontal_scrollbar(editor.bounds.unwrap(), editor.content_width, editor.left)
+                .unwrap();
+        assert_eq!(editor.left, bar.max_scroll);
+        assert!(
+            editor.layout[0].line.width - editor.left <= super::text_width(editor.bounds.unwrap())
+        );
+    });
+    f.scroll(gpui::ScrollDelta::Pixels(point(px(100_000.), px(0.))));
+    assert_eq!(f.view.read_with(&f.visual, |editor, _| editor.left), px(0.));
+    let mut short = Fixture::new(cx, "short");
+    short.scroll(gpui::ScrollDelta::Pixels(point(px(-100.), px(0.))));
+    assert_eq!(
+        short.view.read_with(&short.visual, |editor, _| editor.left),
+        px(0.)
+    );
+}
+#[gpui::test]
+fn horizontal_thumb_drags_outside_surface_and_track_clicks_work(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, &"long line ".repeat(200));
+    let bar = f.view.read_with(&f.visual, |editor, _| {
+        super::horizontal_scrollbar(editor.bounds.unwrap(), editor.content_width, editor.left)
+            .unwrap()
+    });
+    let from = point(bar.thumb.left() + px(4.), bar.thumb.top() + px(2.));
+    let to = point(bar.track.right() + px(30.), bar.track.top() - px(60.));
+    f.visual
+        .simulate_mouse_move(from, None, gpui::Modifiers::default());
+    f.visual
+        .simulate_mouse_down(from, gpui::MouseButton::Left, gpui::Modifiers::default());
+    f.visual.simulate_mouse_move(
+        to,
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    f.visual
+        .simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::default());
+    f.view.read_with(&f.visual, |editor, _| {
+        assert_eq!(editor.left, bar.max_scroll);
+        assert!(editor.scrollbar_drag.is_none());
+        assert!(!editor.document.dirty());
+    });
+    let target = point(
+        bar.track.left() + bar.track.size.width * 0.25,
+        bar.track.top() + px(5.),
+    );
+    f.visual
+        .simulate_mouse_down(target, gpui::MouseButton::Left, gpui::Modifiers::default());
+    f.visual
+        .simulate_mouse_up(target, gpui::MouseButton::Left, gpui::Modifiers::default());
+    assert!(
+        f.view
+            .read_with(&f.visual, |editor, _| editor.left < bar.max_scroll * 0.5)
+    );
+}
+#[gpui::test]
+fn wrapping_resets_horizontal_scroll_and_width_refreshes_after_edits_and_undo(
+    cx: &mut TestAppContext,
+) {
+    let mut f = Fixture::new(cx, &"long line ".repeat(200));
+    f.scroll(gpui::ScrollDelta::Pixels(point(px(-200.), px(0.))));
+    let view = f.view.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |editor, cx| editor.command(Command::Wrap, window, cx))
+    });
+    f.visual.run_until_parked();
+    f.scroll(gpui::ScrollDelta::Pixels(point(px(-200.), px(0.))));
+    assert_eq!(f.view.read_with(&f.visual, |editor, _| editor.left), px(0.));
+    f.visual.update(|window, cx| {
+        view.update(cx, |editor, cx| editor.command(Command::Wrap, window, cx))
+    });
+    f.visual.simulate_keystrokes("cmd-a");
+    f.visual.simulate_input("x");
+    f.scroll(gpui::ScrollDelta::Pixels(point(px(-200.), px(0.))));
+    assert_eq!(f.view.read_with(&f.visual, |editor, _| editor.left), px(0.));
+    f.visual.simulate_keystrokes("cmd-z");
+    f.scroll(gpui::ScrollDelta::Pixels(point(px(-200.), px(0.))));
+    assert!(
+        f.view
+            .read_with(&f.visual, |editor, _| editor.left > px(0.))
+    );
+}
+#[gpui::test]
+fn horizontal_extent_is_stable_when_longest_line_is_offscreen(cx: &mut TestAppContext) {
+    let text = format!("{}\n{}", "long line ".repeat(200), "short\n".repeat(200));
+    let mut f = Fixture::new(cx, &text);
+    let width = f
+        .view
+        .read_with(&f.visual, |editor, _| editor.content_width);
+    f.scroll(gpui::ScrollDelta::Pixels(point(px(-200.), px(-100_000.))));
+    f.view.read_with(&f.visual, |editor, _| {
+        assert_eq!(editor.content_width, width);
+        assert_eq!(editor.left, px(200.));
+    });
+}
+#[gpui::test]
+fn caret_mouse_hit_testing_and_keyboard_reveal_follow_horizontal_offset(cx: &mut TestAppContext) {
+    let text = "abcdef🌍".repeat(100);
+    let mut f = Fixture::new(cx, &text);
+    f.scroll(gpui::ScrollDelta::Pixels(point(px(-200.), px(0.))));
+    let (position, expected) = f.view.read_with(&f.visual, |editor, _| {
+        let bounds = editor.bounds.unwrap();
+        let row = &editor.layout[0];
+        (
+            point(bounds.left() + px(90.), bounds.top() + px(8.)),
+            row.row.range.start + row.line.closest_index_for_x(px(26.) + editor.left),
+        )
+    });
+    f.visual.simulate_mouse_down(
+        position,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    f.visual.simulate_mouse_up(
+        position,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    f.visual.simulate_input("X");
+    let mut expected_text = text.clone();
+    expected_text.insert(expected, 'X');
+    assert_eq!(f.value(), expected_text);
+    f.visual.simulate_keystrokes("cmd-right");
+    assert!(
+        f.view
+            .read_with(&f.visual, |editor, _| editor.left > px(200.))
+    );
+    f.visual.simulate_keystrokes("cmd-left");
+    assert_eq!(f.view.read_with(&f.visual, |editor, _| editor.left), px(0.));
 }
 impl Drop for Fixture {
     fn drop(&mut self) {

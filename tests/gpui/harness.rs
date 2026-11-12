@@ -43,3 +43,7 @@ mod app {
         include!("dispatch.rs");
     }
 }
+#[cfg(test)]
+mod quit_regression {
+    include!("quit.rs");
+}

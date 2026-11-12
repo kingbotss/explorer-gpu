@@ -1796,25 +1796,33 @@ fn syntax_runs(source: &str, font: Font, extension: &str) -> Vec<TextRun> {
     }
     runs
 }
-pub fn review_quit(cx: &mut App, ignored: &[WindowId]) -> bool {
-    for handle in cx.windows() {
-        if ignored.contains(&handle.window_id()) {
-            continue;
-        }
-        if let Some(handle) = handle.downcast::<CodeEditor>() {
-            let dirty = handle
-                .read(cx)
-                .map(|editor| editor.document.dirty())
-                .unwrap_or(false);
-            if dirty {
-                let _ = handle.update(cx, |editor, window, cx| {
-                    editor.pending = Some(Pending::Quit);
-                    window.activate_window();
-                    cx.notify();
-                });
-                return false;
+pub fn review_quit(cx: &mut App) -> Option<AnyWindowHandle> {
+    for any in cx.windows() {
+        if let Some(handle) = any.downcast::<CodeEditor>() {
+            if handle.read(cx).is_ok_and(|editor| editor.document.dirty()) {
+                if handle
+                    .update(cx, |editor, _, cx| {
+                        editor.pending = Some(Pending::Quit);
+                        cx.notify();
+                    })
+                    .is_ok()
+                {
+                    return Some(any);
+                }
             }
         }
     }
-    true
+    None
+}
+pub fn clear_quit_prompts(cx: &mut App) {
+    for any in cx.windows() {
+        if let Some(handle) = any.downcast::<CodeEditor>() {
+            let _ = handle.update(cx, |editor, _, cx| {
+                if editor.pending == Some(Pending::Quit) {
+                    editor.pending = None;
+                    cx.notify();
+                }
+            });
+        }
+    }
 }

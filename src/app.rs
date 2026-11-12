@@ -1937,26 +1937,8 @@ impl Explorer {
             }
             Action::Help => self.show_modal(Modal::Help, "", window, cx),
             Action::Quit => {
-                if self.running.is_some()
-                    || !self.queue.is_empty()
-                    || self
-                        .other
-                        .as_ref()
-                        .and_then(|peer| peer.upgrade())
-                        .is_some_and(|peer| {
-                            let other = peer.read(cx);
-                            other.running.is_some() || !other.queue.is_empty()
-                        })
-                {
-                    self.notice = Some((
-                        "Transfers are running or queued. Finish or cancel them before quitting."
-                            .into(),
-                        true,
-                    ));
-                } else {
-                    self.save();
-                    cx.quit();
-                }
+                self.save();
+                cx.quit();
             }
         }
         cx.notify();
@@ -4340,7 +4322,13 @@ impl Drop for Explorer {
         if let Some(mut r) = self.running.take() {
             r.cancel.store(true, Ordering::Relaxed);
             if let Some(worker) = r.worker.take() {
-                let _ = worker.join();
+                // Never block Cocoa's main thread on filesystem or subprocess
+                // I/O. Normal close/quit is guarded while work is active; an
+                // unexpected release still requests cancellation and lets the
+                // independently owned worker finish its private cleanup.
+                if worker.is_finished() {
+                    let _ = worker.join();
+                }
             }
         }
         self.save();
@@ -4387,6 +4375,11 @@ pub struct Workspace {
 }
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            weak.update(cx, |workspace, cx| workspace.allow_close(cx))
+                .unwrap_or(true)
+        });
         let left = cx.new(|cx| Explorer::new(window, cx));
         let split = left.read(cx).settings.split;
         cx.subscribe_in(&left, window, |this, _, _: &ExplorerEvent, window, cx| {
@@ -4403,6 +4396,28 @@ impl Workspace {
             workspace.toggle(window, cx);
         }
         workspace
+    }
+    fn allow_close(&mut self, cx: &mut Context<Self>) -> bool {
+        let panes = std::iter::once(self.left.clone()).chain(self.right.iter().cloned());
+        let mut allowed = true;
+        for pane in panes {
+            let busy = {
+                let pane = pane.read(cx);
+                pane.running.is_some() || !pane.queue.is_empty()
+            };
+            if busy {
+                allowed = false;
+                pane.update(cx, |pane, cx| {
+                    pane.queue_visible = true;
+                    pane.notice = Some((
+                        "Finish or cancel transfers before closing this window.".into(),
+                        true,
+                    ));
+                    cx.notify();
+                });
+            }
+        }
+        allowed
     }
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.split
@@ -4554,7 +4569,7 @@ impl Render for Workspace {
     }
 }
 
-pub fn can_quit(cx: &mut App) -> bool {
+pub fn quit_blocker(cx: &mut App) -> Option<AnyWindowHandle> {
     for handle in cx.windows() {
         let mut panes = Vec::new();
         if let Some(workspace) = handle.downcast::<Workspace>() {
@@ -4588,9 +4603,8 @@ pub fn can_quit(cx: &mut App) -> bool {
                     cx.notify();
                 });
             }
-            let _ = cx.update_window(handle, |_, window, _| window.activate_window());
-            return false;
+            return Some(handle);
         }
     }
-    true
+    None
 }

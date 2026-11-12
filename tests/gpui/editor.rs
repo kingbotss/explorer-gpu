@@ -508,3 +508,72 @@ fn periodic_editor_recovery_preserves_original_and_clears_after_save(cx: &mut Te
     f.visual.simulate_keystrokes("cmd-s");
     assert!(store.list().unwrap().is_empty());
 }
+
+#[gpui::test]
+fn quit_after_cancelled_editor_review_can_be_retried_and_saved(cx: &mut TestAppContext) {
+    use crate::editor_quit::testing as quit;
+    let mut f = Fixture::new(cx, "original");
+    f.visual.simulate_input("edited ");
+    f.visual.update(|_, cx| quit::install(cx));
+    assert_eq!(quit::request(), 0);
+    quit::drain();
+    assert_eq!(quit::terminated(), 0);
+    assert!(
+        f.view
+            .read_with(&f.visual, |editor, _| editor.pending == Some(Pending::Quit))
+    );
+    assert_eq!(quit::revealed().len(), 1);
+    f.visual.simulate_keystrokes("escape");
+    quit::drain();
+    assert!(quit::idle());
+    assert!(
+        f.view
+            .read_with(&f.visual, |editor, _| editor.pending.is_none())
+    );
+    assert_eq!(f.value(), "edited original");
+    quit::request();
+    quit::drain();
+    f.visual.simulate_keystrokes("cmd-s");
+    quit::drain();
+    assert_eq!(quit::terminated(), 1);
+    assert_eq!(std::fs::read_to_string(&f.path).unwrap(), "edited original");
+}
+#[gpui::test]
+fn quitting_with_multiple_dirty_editors_saves_all_before_native_shutdown(cx: &mut TestAppContext) {
+    use crate::editor_quit::testing as quit;
+    let mut first = Fixture::new(cx, "first");
+    let mut second = Fixture::new(cx, "second");
+    first.visual.simulate_input("new ");
+    second.visual.simulate_input("new ");
+    first.visual.update(|_, cx| quit::install(cx));
+    quit::request();
+    quit::drain();
+    assert_eq!(quit::terminated(), 0);
+    first.visual.simulate_keystrokes("cmd-s");
+    quit::drain();
+    assert_eq!(quit::terminated(), 0);
+    second.visual.simulate_keystrokes("cmd-s");
+    quit::drain();
+    assert_eq!(quit::terminated(), 1);
+    assert_eq!(std::fs::read_to_string(&first.path).unwrap(), "new first");
+    assert_eq!(std::fs::read_to_string(&second.path).unwrap(), "new second");
+}
+#[gpui::test]
+fn discarding_last_dirty_editor_finishes_quit_without_stale_callback(cx: &mut TestAppContext) {
+    use crate::editor_quit::testing as quit;
+    let mut f = Fixture::new(cx, "original");
+    f.visual.simulate_input("edited ");
+    f.visual.update(|_, cx| quit::install(cx));
+    quit::request();
+    quit::drain();
+    let view = f.view.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |editor, cx| {
+            editor.command(Command::Discard, window, cx)
+        })
+    });
+    quit::drain();
+    assert_eq!(quit::terminated(), 1);
+    assert!(quit::idle());
+    assert_eq!(std::fs::read_to_string(&f.path).unwrap(), "original");
+}

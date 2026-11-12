@@ -1,7 +1,7 @@
 use super::{Entry, Explorer, Modal, Session, Sort, Tab};
 use gpui::{
-    Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext,
-    VisualTestContext, point, px,
+    AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
+    TestAppContext, VisualTestContext, point, px,
 };
 use std::path::PathBuf;
 use std::{
@@ -987,4 +987,118 @@ fn workspace_copy_button_transfers_to_other_pane_without_changing_source(cx: &mu
     );
     assert!(file.exists());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[gpui::test]
+fn busy_quit_is_cancelled_with_visible_transfer_window_and_can_be_retried(cx: &mut TestAppContext) {
+    use crate::editor_quit::testing as quit;
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let (_tx, rx) = std::sync::mpsc::channel();
+    f.visual.update(|_, cx| {
+        quit::install(cx);
+        view.update(cx, |view, _| {
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let control = std::sync::Arc::new(crate::jobs::Control::new(cancel.clone(), true));
+            view.running = Some(super::Running {
+                cancel,
+                control,
+                rx,
+                label: "Paused transfer".into(),
+                bytes: 0,
+                worker: None,
+                cut_clipboard_version: None,
+            });
+        });
+    });
+    assert_eq!(quit::request(), 0);
+    quit::drain();
+    assert_eq!(quit::terminated(), 0);
+    assert!(quit::idle());
+    assert_eq!(quit::revealed().len(), 1);
+    f.visual.read(|cx| {
+        let view = f.view.read(cx);
+        assert!(view.queue_visible);
+        assert!(view.notice.as_ref().unwrap().0.contains("Finish or cancel"));
+    });
+    f.visual
+        .update(|_, cx| view.update(cx, |view, _| view.running = None));
+    quit::request();
+    quit::drain();
+    assert_eq!(quit::terminated(), 1);
+}
+
+#[gpui::test]
+fn closing_workspace_with_transfers_keeps_window_responsive_until_work_is_done(
+    cx: &mut TestAppContext,
+) {
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let view = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    visual.update(|_, cx| {
+        view.update(cx, |workspace, cx| {
+            workspace.left.update(cx, |left, _| {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let control = std::sync::Arc::new(crate::jobs::Control::new(cancel.clone(), true));
+                left.running = Some(super::Running {
+                    cancel,
+                    control,
+                    rx,
+                    label: "Working".into(),
+                    bytes: 0,
+                    worker: None,
+                    cut_clipboard_version: None,
+                });
+            });
+            assert!(!workspace.allow_close(cx));
+            assert!(workspace.left.read(cx).queue_visible);
+            workspace.left.update(cx, |left, _| left.running = None);
+            assert!(workspace.allow_close(cx));
+        })
+    });
+}
+#[gpui::test]
+fn unexpected_view_release_cancels_without_joining_a_blocked_worker_on_ui_thread(
+    cx: &mut TestAppContext,
+) {
+    let mut f = Fixture::new(cx, false, false);
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        let _ = done_tx.send(());
+    });
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = cancel.clone();
+    let (_tx, rx) = std::sync::mpsc::channel();
+    f.visual.update(|window, cx| {
+        let entity = cx.new(|cx| {
+            let mut view = Explorer::new(window, cx);
+            let control = std::sync::Arc::new(crate::jobs::Control::new(cancel.clone(), true));
+            view.running = Some(super::Running {
+                cancel,
+                control,
+                rx,
+                label: "Blocked I/O".into(),
+                bytes: 0,
+                worker: Some(worker),
+                cut_clipboard_version: None,
+            });
+            view
+        });
+        drop(entity);
+    });
+    assert!(observed.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(
+        matches!(
+            done_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ),
+        "view destruction waited for the blocked worker"
+    );
+    release_tx.send(()).unwrap();
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap();
 }

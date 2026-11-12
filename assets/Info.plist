@@ -4,8 +4,8 @@
 <key>CFBundleName</key><string>Explorer</string>
 <key>CFBundleDisplayName</key><string>Explorer</string>
 <key>CFBundleIdentifier</key><string>com.explorer.mac</string>
-<key>CFBundleVersion</key><string>16</string>
-<key>CFBundleShortVersionString</key><string>0.6.2</string>
+<key>CFBundleVersion</key><string>17</string>
+<key>CFBundleShortVersionString</key><string>0.6.3</string>
 <key>CFBundleExecutable</key><string>Explorer</string>
 <key>CFBundleIconFile</key><string>Explorer.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>

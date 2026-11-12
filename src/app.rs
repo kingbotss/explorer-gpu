@@ -187,6 +187,7 @@ pub enum Action {
     NewFolder,
     NewFile,
     Copy,
+    CopyPath,
     Cut,
     Paste,
     Duplicate,
@@ -1485,6 +1486,10 @@ impl Explorer {
             .collect()
     }
     pub fn perform(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        let background_menu = self
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.kind == MenuKind::Background);
         let terminal_path = (action == Action::Terminal).then(|| self.terminal_path());
         let all_sizes = self
             .menu
@@ -1753,6 +1758,36 @@ impl Explorer {
                 window,
                 cx,
             ),
+            Action::CopyPath => {
+                let paths = if background_menu || paths.is_empty() {
+                    vec![self.tab().path.clone()]
+                } else {
+                    paths
+                };
+                if let Some(text) = paths
+                    .iter()
+                    .map(|path| path.to_str())
+                    .collect::<Option<Vec<_>>>()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.join("\n")));
+                    self.clipboard.clear();
+                    self.cut = false;
+                    self.clipboard_version = -1;
+                    self.notice = Some((
+                        format!(
+                            "Copied {} path{}",
+                            paths.len(),
+                            if paths.len() == 1 { "" } else { "s" }
+                        ),
+                        false,
+                    ));
+                } else {
+                    self.notice = Some((
+                        "This path cannot be represented as UTF-8 text.".into(),
+                        true,
+                    ));
+                }
+            }
             Action::Copy | Action::Cut => {
                 if !paths.is_empty() {
                     match native::clipboard_write(&paths) {
@@ -1971,6 +2006,7 @@ impl Explorer {
                 "w" => Some(Action::CloseTab),
                 "r" => Some(Action::Refresh),
                 "n" if m.shift => Some(Action::NewFolder),
+                "c" if m.alt => Some(Action::CopyPath),
                 "c" => Some(Action::Copy),
                 "x" => Some(Action::Cut),
                 "v" => Some(Action::Paste),
@@ -3593,6 +3629,7 @@ impl Explorer {
                     idle && !self.tab().entries.is_empty(),
                 ),
                 (Action::Refresh, "Refresh", "refresh", "⌘R", true),
+                (Action::CopyPath, "Copy as path", "copy", "⌥⌘C", true),
                 (Action::Reveal, "Show in Finder", "folder", "", true),
             ],
             MenuKind::Selection if self.in_trash() => vec![
@@ -3606,6 +3643,7 @@ impl Explorer {
                 ),
                 (Action::QuickLook, "Quick Look", "eye", "Space", n > 0),
                 (Action::Copy, "Copy", "copy", "⌘C", n > 0),
+                (Action::CopyPath, "Copy as path", "copy", "⌥⌘C", n > 0),
                 (Action::Reveal, "Show in Finder", "folder", "", n > 0),
                 (Action::Properties, "Properties", "info", "⌘I", true),
                 (
@@ -3620,6 +3658,7 @@ impl Explorer {
                 (Action::NewFolder, "New folder", "plus", "⇧⌘N", idle),
                 (Action::NewFile, "New file", "file", "", idle),
                 (Action::Paste, "Paste", "paste", "⌘V", true),
+                (Action::CopyPath, "Copy as path", "copy", "⌥⌘C", true),
                 (
                     Action::Undo,
                     "Undo last operation",
@@ -3667,6 +3706,7 @@ impl Explorer {
                 (Action::Terminal, "Open in Terminal", "terminal", "", true),
                 (Action::Copy, "Copy", "copy", "⌘C", n > 0),
                 (Action::Cut, "Cut", "cut", "⌘X", n > 0),
+                (Action::CopyPath, "Copy as path", "copy", "⌥⌘C", n > 0),
                 (Action::Paste, "Paste", "paste", "⌘V", true),
                 (Action::Rename, "Rename", "rename", "F2", n == 1 && idle),
                 (Action::Duplicate, "Duplicate", "copy", "⌘D", n > 0 && idle),
@@ -3706,6 +3746,8 @@ impl Explorer {
                 .left(x)
                 .top(y)
                 .w(px(250.))
+                .max_h((size.height - px(8.)).max(px(32.)))
+                .overflow_y_scroll()
                 .py_1()
                 .rounded_lg()
                 .bg(rgb(p.bg))
@@ -3730,6 +3772,9 @@ impl Explorer {
                                 })
                                 .when(action == Action::Dark, |d| {
                                     d.debug_selector(|| "menu-theme".into())
+                                })
+                                .when(action == Action::CopyPath, |d| {
+                                    d.debug_selector(|| "menu-copy-path".into())
                                 })
                                 .when(action == Action::SortModified, |d| {
                                     d.debug_selector(|| "menu-sort-modified".to_owned())
@@ -4033,7 +4078,7 @@ impl Explorer {
             Modal::Help => {
                 content=content.children([
                 ("New / close tab","⌘T / ⌘W"),("Go to path / search","⌘L / ⌘F"),("Search subfolders","Enter in search field"),
-                ("Back / forward / up","⌘[ / ⌘] / ⌘↑"),("Open / Quick Look","Enter / Space"),("Copy / cut / paste","⌘C / ⌘X / ⌘V"),
+                ("Back / forward / up","⌘[ / ⌘] / ⌘↑"),("Open / Quick Look","Enter / Space"),("Copy / cut / paste","⌘C / ⌘X / ⌘V"),("Copy as path","⌥⌘C"),
                 ("New folder / rename","⇧⌘N / F2"),("Duplicate / undo","⌘D / ⌘Z"),("Move to Trash","⌘Backspace"),
                 ("Select multiple / range","⌘Click / ⇧Click"),("List / grid view","⌘1 / ⌘2"),("Hidden files / preview","⇧⌘. / ⇧⌘P"),
                 ("Properties / refresh","⌘I / ⌘R"),

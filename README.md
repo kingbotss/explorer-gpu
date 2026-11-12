@@ -2,11 +2,11 @@
 
 A native Rust + GPUI file manager with a Windows 11 Explorer-style interface: neutral surfaces, compact tabs and command bar, yellow folder icons, a navigation tree, details/grid views, and an optional preview pane. GPUI renders the interface directly; there is no browser or webview.
 
-**Version 0.6.2 built.** Compiler checks, the release build, and all 203 automated tests pass: 97 core, 10 worker, 16 native-operation, and 80 rendered GPUI tests. This macOS release restores the original header and command menus, placing folder comparison and workspace commands in Tools beside the theme button. It retains the quit fixes, dual panes, transfer queues and conflict decisions, live folder refresh, resizable columns and per-folder layouts, batch-rename previews, structured filename/content search, editor recovery and JSON tools, and read-only folder comparison. The signed app is `dist/Explorer.app`; the verified installer is `dist/Explorer-0.6.2-macOS.dmg`. Full Windows Explorer/Finder parity and Windows builds are not claimed.
+**Version 0.6.3 built.** Compiler checks, the release build, and all 206 automated tests pass: 97 core, 10 worker, 16 native-operation, and 83 rendered GPUI tests. This macOS release adds Copy as path to selection and background menus, with Option–Command–C for selected paths or the current folder. The original header and command menus remain, with workspace commands in Tools beside the theme button. It retains the quit fixes, dual panes, transfer queues and conflict decisions, live folder refresh, resizable columns and per-folder layouts, batch-rename previews, structured filename/content search, editor recovery and JSON tools, and read-only folder comparison. The signed app is `dist/Explorer.app`; the verified installer is `dist/Explorer-0.6.3-macOS.dmg`. Full Windows Explorer/Finder parity and Windows builds are not claimed.
 
 ## Run
 
-Version 0.6.2 shows the user's Trash and accessible Trash folders on mounted volumes in the Trash sidebar location. Folder-size recalculation remains in Properties; selection still calculates automatically. Folder presses pair using at least 500 ms, or the system interval if longer. A bounded input log records the configured/effective intervals, actual event counts, and activation decisions. Quit the running copy and reopen the updated app; the title bar and About Explorer show the version.
+Version 0.6.3 shows the user's Trash and accessible Trash folders on mounted volumes in the Trash sidebar location. Folder-size recalculation remains in Properties; selection still calculates automatically. Folder presses pair using at least 500 ms, or the system interval if longer. A bounded input log records the configured/effective intervals, actual event counts, and activation decisions. Quit the running copy and reopen the updated app; the title bar and About Explorer show the version.
 
 Requires macOS 12+, a recent stable Rust toolchain (edition 2024), Xcode command-line tools, and internet access for the first dependency download. GPUI is pinned to 0.2.2 with its `runtime_shaders` feature: macOS compiles the embedded Metal shaders at launch, so the separate Xcode Metal compiler download is not required.
 
@@ -69,6 +69,8 @@ Existing destinations are never silently overwritten or merged. Paste collisions
 
 Quit requests are reviewed in the normal event loop. AppKit termination is initially cancelled, then requested again after GPUI releases its App borrow and unsaved-editor decisions have finished. The handler never leaves Cocoa waiting for `NSTerminateLater`/`replyToApplicationShouldTerminate:`. Repeated requests share a review, cancellation invalidates stale callbacks, and review errors reset the state so Quit can be retried. Unsaved-editor and active-transfer windows are deminiaturized and brought forward using their exact native window handles. Final native termination runs outside all GPUI updates, avoiding re-entry into the shutdown borrow. Quit diagnostics rotate locally at `~/Library/Application Support/Explorer/quit.log` (128 KB, plus `quit.previous.log`), are private, and are disabled in tests. Automated quit tests use a native-host stand-in that synchronously re-borrows GPUI during shutdown; live Dock/menu/Command-Q validation is still required on macOS.
 
+Right-click a file or folder and choose **Copy as path**, or press **Option–Command–C**. Multiple selections copy full paths in display order, one per line, without shell quoting. Symlinks copy the link’s location. The background menu copies the current folder even when items remain selected.
+
 ## File-manager workflows
 
 - **Dual panes:** choose Tools → Dual panes beside the theme button. Each pane has its own tabs, navigation, selection, search, and transfer queue. Click the source pane, select files, and use Copy to other pane or Move to other pane. Internal drag/drop between panes also copies files. Switch back with Single pane; finish/cancel the other pane's queue before hiding it. In split mode, each pane uses a compact layout; wide command bars and detail columns scroll horizontally.
@@ -103,6 +105,7 @@ For `.json`/`.ipynb`, Validate JSON reports line/column errors and highlights th
 | Back / forward / up | Command [ / Command ] / Command Up |
 | Open / Quick Look | Enter / Space |
 | Copy / cut / paste | Command C / Command X / Command V |
+| Copy as path | Option Command C |
 | New folder / rename | Shift Command N / F2 |
 | Duplicate / undo file operation | Command D / Command Z |
 | Move to Trash | Command Backspace |

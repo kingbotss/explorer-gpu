@@ -1182,3 +1182,78 @@ fn legacy_view_menu_keeps_theme_and_view_items_without_workspace_commands(cx: &m
     assert!(f.visual.debug_bounds("compare-folders").is_none());
     assert!(f.visual.debug_bounds("workspace-split").is_none());
 }
+
+#[gpui::test]
+fn copy_as_path_menu_copies_symlink_location_and_clears_cut_state(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, true);
+    let view = f.view.clone();
+    f.visual.update(|_, cx| {
+        view.update(cx, |view, _| {
+            view.clipboard = vec![f.expected.clone()];
+            view.cut = true;
+            view.clipboard_version = 42;
+        })
+    });
+    let row = f.point("first-file-row");
+    f.visual
+        .simulate_mouse_down(row, MouseButton::Right, Modifiers::default());
+    let item = f.point("menu-copy-path");
+    f.click(item, Modifiers::default(), 1, false);
+    assert_eq!(
+        f.visual
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some(f.expected.to_str().unwrap().to_owned())
+    );
+    f.visual.read(|cx| {
+        let view = view.read(cx);
+        assert!(view.clipboard.is_empty());
+        assert!(!view.cut);
+        assert_eq!(view.clipboard_version, -1);
+        assert!(view.menu.is_none());
+    });
+}
+
+#[gpui::test]
+fn copy_as_path_shortcut_copies_multiple_files_as_plain_text_in_display_order(
+    cx: &mut TestAppContext,
+) {
+    let mut f = Fixture::new(cx, false, false);
+    let entries = file_entries(&f.path, &["hello world.txt", "café 'quoted'.json"]);
+    let expected = format!(
+        "{}\n{}",
+        entries[0].path.display(),
+        entries[1].path.display()
+    );
+    let view = f.view.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |view, _| {
+            view.tab_mut().selected = entries.iter().map(|entry| entry.path.clone()).collect();
+            view.tab_mut().entries = entries;
+            view.visible = vec![0, 1];
+            view.focus.focus(window);
+        })
+    });
+    f.visual.simulate_keystrokes("alt-cmd-c");
+    assert_eq!(
+        f.visual
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some(expected)
+    );
+}
+
+#[gpui::test]
+fn copy_as_path_background_menu_uses_current_folder_with_selection(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    f.select_then_finish_sequence();
+    let area = f.visual.debug_bounds("files-area").unwrap();
+    let empty = point(area.left() + px(20.), area.bottom() - px(20.));
+    f.visual
+        .simulate_mouse_down(empty, MouseButton::Right, Modifiers::default());
+    let item = f.point("menu-copy-path");
+    f.click(item, Modifiers::default(), 1, false);
+    assert_eq!(
+        f.visual
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some(f.path.to_str().unwrap().to_owned())
+    );
+}

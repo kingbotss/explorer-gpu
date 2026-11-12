@@ -37,6 +37,41 @@ struct PaintedRow {
     line: ShapedLine,
     y: Pixels,
 }
+const SCROLLBAR_WIDTH: f32 = 14.;
+struct Scrollbar {
+    track: Bounds<Pixels>,
+    thumb: Bounds<Pixels>,
+    max_scroll: Pixels,
+}
+fn scrollbar(
+    bounds: Bounds<Pixels>,
+    total_rows: usize,
+    line_height: Pixels,
+    offset: Pixels,
+) -> Option<Scrollbar> {
+    let content_height = line_height * total_rows as f32;
+    let max_scroll = (content_height - bounds.size.height).max(px(0.));
+    if max_scroll <= px(0.) || bounds.size.height <= px(0.) {
+        return None;
+    }
+    let track = Bounds::new(
+        point(bounds.right() - px(SCROLLBAR_WIDTH), bounds.top()),
+        size(px(SCROLLBAR_WIDTH), bounds.size.height),
+    );
+    let thumb_height = (bounds.size.height * (bounds.size.height / content_height))
+        .max(px(24.))
+        .min(bounds.size.height);
+    let travel = bounds.size.height - thumb_height;
+    let y = track.top() + travel * (offset.clamp(px(0.), max_scroll) / max_scroll);
+    Some(Scrollbar {
+        track,
+        thumb: Bounds::new(
+            point(track.left() + px(3.), y),
+            size(px(SCROLLBAR_WIDTH - 6.), thumb_height),
+        ),
+        max_scroll,
+    })
+}
 pub struct CodeEditor {
     document: Document,
     focus: FocusHandle,
@@ -45,8 +80,9 @@ pub struct CodeEditor {
     find: bool,
     wrap: bool,
     font_size: f32,
-    top: usize,
-    wheel_remainder: f32,
+    scroll_y: Pixels,
+    total_rows: usize,
+    scrollbar_drag: Option<Pixels>,
     left: Pixels,
     viewport: usize,
     layout: Vec<PaintedRow>,
@@ -135,8 +171,9 @@ impl CodeEditor {
             find: false,
             wrap: false,
             font_size: 13.,
-            top: 0,
-            wheel_remainder: 0.,
+            scroll_y: px(0.),
+            total_rows: 0,
+            scrollbar_drag: None,
             left: px(0.),
             viewport: 30,
             layout: Vec::new(),
@@ -205,7 +242,7 @@ impl CodeEditor {
         match Document::open(&self.document.path) {
             Ok(document) => {
                 self.document = document;
-                self.top = 0;
+                self.scroll_y = px(0.);
                 self.left = px(0.);
                 self.reveal = true;
                 self.notice = None;
@@ -467,7 +504,11 @@ impl CodeEditor {
             return 0;
         };
         let height = px(self.font_size + 8.);
-        let local = ((position.y - bounds.top()) / height).floor().max(0.) as usize;
+        let fraction =
+            self.scroll_y - height * (f32::from(self.scroll_y) / f32::from(height)).floor();
+        let local = ((position.y - bounds.top() + fraction) / height)
+            .floor()
+            .max(0.) as usize;
         let Some(row) = self
             .layout
             .get(local.min(self.layout.len().saturating_sub(1)))
@@ -478,6 +519,30 @@ impl CodeEditor {
             + row
                 .line
                 .closest_index_for_x(position.x - bounds.left() - px(64.) + self.left)
+    }
+    fn set_scroll_y(&mut self, offset: Pixels) {
+        let max_scroll = self.bounds.map_or(px(0.), |bounds| {
+            (px(self.font_size + 8.) * self.total_rows as f32 - bounds.size.height).max(px(0.))
+        });
+        self.scroll_y = offset.clamp(px(0.), max_scroll);
+        self.reveal = false;
+    }
+    fn drag_scrollbar(&mut self, position: Point<Pixels>) {
+        if let (Some(bounds), Some(grab)) = (self.bounds, self.scrollbar_drag) {
+            if let Some(bar) = scrollbar(
+                bounds,
+                self.total_rows,
+                px(self.font_size + 8.),
+                self.scroll_y,
+            ) {
+                let travel = bar.track.size.height - bar.thumb.size.height;
+                if travel > px(0.) {
+                    self.set_scroll_y(
+                        bar.max_scroll * ((position.y - bar.track.top() - grab) / travel),
+                    );
+                }
+            }
+        }
     }
     fn button(
         &self,
@@ -785,6 +850,27 @@ impl Render for CodeEditor {
                             if this.pending.is_some() || this.saving {
                                 return;
                             }
+                            if let Some(bounds) = this.bounds {
+                                if let Some(bar) = scrollbar(
+                                    bounds,
+                                    this.total_rows,
+                                    px(this.font_size + 8.),
+                                    this.scroll_y,
+                                ) {
+                                    if bar.track.contains(&e.position) {
+                                        this.scrollbar_drag =
+                                            Some(if bar.thumb.contains(&e.position) {
+                                                e.position.y - bar.thumb.top()
+                                            } else {
+                                                bar.thumb.size.height / 2.
+                                            });
+                                        this.drag_scrollbar(e.position);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                        return;
+                                    }
+                                }
+                            }
                             this.focus.focus(window);
                             let index = this.document.buffer.text.boundary(this.index(e.position));
                             this.document.buffer.text.cursor = index;
@@ -813,7 +899,10 @@ impl Render for CodeEditor {
                         }),
                     )
                     .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                        if this.dragging {
+                        if this.scrollbar_drag.is_some() {
+                            this.drag_scrollbar(e.position);
+                            cx.notify();
+                        } else if this.dragging {
                             this.document.buffer.text.cursor =
                                 this.document.buffer.text.boundary(this.index(e.position));
                             cx.notify();
@@ -821,19 +910,21 @@ impl Render for CodeEditor {
                     }))
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.dragging = false),
+                        cx.listener(|this, _, _, _| {
+                            this.dragging = false;
+                            this.scrollbar_drag = None;
+                        }),
                     )
                     .on_mouse_up_out(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.dragging = false),
+                        cx.listener(|this, _, _, _| {
+                            this.dragging = false;
+                            this.scrollbar_drag = None;
+                        }),
                     )
                     .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
                         let delta = e.delta.pixel_delta(px(this.font_size + 8.));
-                        let accumulated =
-                            this.wheel_remainder - f32::from(delta.y) / (this.font_size + 8.);
-                        let count = accumulated.trunc() as isize;
-                        this.wheel_remainder = accumulated - count as f32;
-                        this.top = this.top.saturating_add_signed(count);
+                        this.set_scroll_y(this.scroll_y - delta.y);
                         this.left = (this.left - delta.x).max(px(0.));
                         this.reveal = false;
                         cx.stop_propagation();
@@ -844,32 +935,40 @@ impl Render for CodeEditor {
                             move |bounds, window, cx| {
                                 let editor = entity.read(cx);
                                 let height = px(editor.font_size + 8.);
-                                let count = (bounds.size.height / height).ceil().max(1.) as usize;
+                                let count = (bounds.size.height / height).floor().max(1.) as usize;
                                 let columns = editor.wrap.then(|| {
-                                    (f32::from(bounds.size.width - px(76.))
+                                    (f32::from(bounds.size.width - px(76. + SCROLLBAR_WIDTH))
                                         / (editor.font_size * 0.62))
                                         .floor()
                                         .max(1.) as usize
                                 });
                                 let rows = rows(&editor.document.buffer.text.value, columns);
+                                let total_rows = rows.len();
+                                let max_scroll =
+                                    (height * total_rows as f32 - bounds.size.height).max(px(0.));
                                 let cursor = editor.document.buffer.text.cursor;
-                                let mut top = editor.top.min(rows.len().saturating_sub(count));
+                                let mut scroll_y = editor.scroll_y.clamp(px(0.), max_scroll);
                                 if editor.reveal {
                                     if let Some(index) = rows.iter().position(|row| {
                                         cursor >= row.range.start && cursor <= row.range.end
                                     }) {
-                                        if index < top {
-                                            top = index;
-                                        } else if index >= top + count {
-                                            top = index + 1 - count;
+                                        let caret_top = height * index as f32;
+                                        if caret_top < scroll_y {
+                                            scroll_y = caret_top;
+                                        } else if caret_top + height > scroll_y + bounds.size.height
+                                        {
+                                            scroll_y = caret_top + height - bounds.size.height;
                                         }
                                     }
                                 }
+                                scroll_y = scroll_y.clamp(px(0.), max_scroll);
+                                let top = (scroll_y / height).floor() as usize;
+                                let fraction = scroll_y - height * top as f32;
                                 let style = window.text_style();
                                 let mut painted = Vec::new();
                                 let mut left = if editor.wrap { px(0.) } else { editor.left };
                                 for (index, row) in
-                                    rows.into_iter().skip(top).take(count + 1).enumerate()
+                                    rows.into_iter().skip(top).take(count + 2).enumerate()
                                 {
                                     let source =
                                         &editor.document.buffer.text.value[row.range.clone()];
@@ -896,7 +995,8 @@ impl Render for CodeEditor {
                                         && !editor.wrap
                                     {
                                         let x = line.x_for_index(cursor - row.range.start);
-                                        let width = (bounds.size.width - px(84.)).max(px(1.));
+                                        let width = (bounds.size.width - px(84. + SCROLLBAR_WIDTH))
+                                            .max(px(1.));
                                         if x < left {
                                             left = x;
                                         } else if x > left + width {
@@ -906,17 +1006,73 @@ impl Render for CodeEditor {
                                     painted.push(PaintedRow {
                                         row,
                                         line,
-                                        y: height * index as f32,
+                                        y: height * index as f32 - fraction,
                                     });
                                 }
-                                (painted, top, left, count, height)
+                                (painted, scroll_y, left, count, height, total_rows)
                             },
-                            move |bounds, (painted, top, left, count, height), window, cx| {
+                            move |bounds,
+                                  (painted, scroll_y, left, count, height, total_rows),
+                                  window,
+                                  cx| {
                                 let editor = painter.read(cx);
                                 let focus = editor.focus.clone();
                                 let selection = editor.document.buffer.text.selection();
                                 let cursor = editor.document.buffer.text.cursor;
                                 let marked = editor.document.buffer.text.marked.clone();
+                                let scrollbar_dragging = editor.scrollbar_drag.is_some();
+                                if scrollbar_dragging {
+                                    let weak = painter.downgrade();
+                                    window.on_mouse_event(
+                                        move |event: &MouseMoveEvent, phase, _, cx| {
+                                            if phase != DispatchPhase::Capture {
+                                                return;
+                                            }
+                                            let handled = weak
+                                                .update(cx, |editor, cx| {
+                                                    if editor.scrollbar_drag.is_none() {
+                                                        return false;
+                                                    }
+                                                    if event.pressed_button
+                                                        == Some(MouseButton::Left)
+                                                    {
+                                                        editor.drag_scrollbar(event.position);
+                                                    } else {
+                                                        editor.scrollbar_drag = None;
+                                                    }
+                                                    cx.notify();
+                                                    true
+                                                })
+                                                .unwrap_or(false);
+                                            if handled {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    );
+                                    let weak = painter.downgrade();
+                                    window.on_mouse_event(
+                                        move |event: &MouseUpEvent, phase, _, cx| {
+                                            if phase != DispatchPhase::Capture
+                                                || event.button != MouseButton::Left
+                                            {
+                                                return;
+                                            }
+                                            let handled = weak
+                                                .update(cx, |editor, cx| {
+                                                    let active =
+                                                        editor.scrollbar_drag.take().is_some();
+                                                    if active {
+                                                        cx.notify();
+                                                    }
+                                                    active
+                                                })
+                                                .unwrap_or(false);
+                                            if handled {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    );
+                                }
                                 window.handle_input(
                                     &focus,
                                     ElementInputHandler::new(bounds, painter.clone()),
@@ -957,7 +1113,8 @@ impl Render for CodeEditor {
                                             bounds: Bounds::new(
                                                 point(bounds.left() + px(54.), bounds.top()),
                                                 size(
-                                                    (bounds.size.width - px(54.)).max(px(0.)),
+                                                    (bounds.size.width - px(54. + SCROLLBAR_WIDTH))
+                                                        .max(px(0.)),
                                                     bounds.size.height,
                                                 ),
                                             ),
@@ -1029,10 +1186,22 @@ impl Render for CodeEditor {
                                         },
                                     );
                                 }
+                                if let Some(bar) = scrollbar(bounds, total_rows, height, scroll_y) {
+                                    window.paint_quad(fill(bar.track, rgb(0xf1f3f7)));
+                                    window.paint_quad(fill(
+                                        bar.thumb,
+                                        if scrollbar_dragging {
+                                            rgb(0x73839b)
+                                        } else {
+                                            rgb(0xa6b0c0)
+                                        },
+                                    ));
+                                }
                                 painter.update(cx, |editor, _| {
                                     editor.layout = painted;
                                     editor.bounds = Some(bounds);
-                                    editor.top = top;
+                                    editor.scroll_y = scroll_y;
+                                    editor.total_rows = total_rows;
                                     editor.left = left;
                                     editor.viewport = count;
                                     editor.reveal = false;

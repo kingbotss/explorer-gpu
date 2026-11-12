@@ -32,6 +32,18 @@ impl Fixture {
             editor.document.buffer.text.value.clone()
         })
     }
+    fn scroll(&mut self, delta: gpui::ScrollDelta) {
+        let bounds = self.visual.debug_bounds("editor-surface").unwrap();
+        let position = point(bounds.left() + px(100.), bounds.top() + px(100.));
+        self.visual
+            .simulate_mouse_move(position, None, gpui::Modifiers::default());
+        self.visual.simulate_event(gpui::ScrollWheelEvent {
+            position,
+            delta,
+            ..Default::default()
+        });
+        self.visual.run_until_parked();
+    }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -113,4 +125,152 @@ fn find_replace_all_is_undoable_and_disk_conflict_keeps_edits(cx: &mut TestAppCo
     assert!(f.view.read_with(&f.visual, |editor, _| {
         editor.notice.as_ref().unwrap().contains("changed on disk")
     }));
+}
+#[gpui::test]
+fn vertical_mouse_wheel_moves_rendered_text_without_moving_caret(cx: &mut TestAppContext) {
+    let text = (0..200).map(|i| format!("line {i}\n")).collect::<String>();
+    let mut f = Fixture::new(cx, &text);
+    f.scroll(gpui::ScrollDelta::Lines(point(0., -6.)));
+    assert!(f.view.read_with(
+        &f.visual,
+        |editor, _| editor.layout.first().unwrap().row.line > 1
+    ));
+    assert_eq!(
+        f.view
+            .read_with(&f.visual, |editor, _| editor.document.buffer.text.cursor),
+        0
+    );
+    assert_eq!(f.value(), text);
+}
+#[gpui::test]
+fn small_trackpad_delta_moves_content_without_waiting_for_a_full_line(cx: &mut TestAppContext) {
+    let text = (0..200).map(|i| format!("line {i}\n")).collect::<String>();
+    let mut f = Fixture::new(cx, &text);
+    f.scroll(gpui::ScrollDelta::Pixels(point(px(0.), px(-4.))));
+    assert!(
+        f.view
+            .read_with(&f.visual, |editor, _| editor.layout.first().unwrap().y
+                < px(0.))
+    );
+}
+#[gpui::test]
+fn scrolling_clamps_at_ends_and_last_line_can_be_fully_seen(cx: &mut TestAppContext) {
+    let text = (0..200).map(|i| format!("line {i}\n")).collect::<String>();
+    let mut f = Fixture::new(cx, &text);
+    f.scroll(gpui::ScrollDelta::Pixels(point(px(0.), px(-100_000.))));
+    f.view.read_with(&f.visual, |editor, _| {
+        let bounds = editor.bounds.unwrap();
+        let last = editor.layout.last().unwrap();
+        assert_eq!(last.row.range.end, editor.document.buffer.text.value.len());
+        assert!(last.y + px(editor.font_size + 8.) <= bounds.size.height + px(0.01));
+        assert!(
+            super::scrollbar(
+                bounds,
+                editor.total_rows,
+                px(editor.font_size + 8.),
+                editor.scroll_y
+            )
+            .is_some()
+        );
+    });
+    f.scroll(gpui::ScrollDelta::Pixels(point(px(0.), px(100_000.))));
+    assert_eq!(
+        f.view.read_with(&f.visual, |editor, _| editor.scroll_y),
+        px(0.)
+    );
+}
+#[gpui::test]
+fn scrollbar_can_be_dragged_outside_surface_without_editing_document(cx: &mut TestAppContext) {
+    let text = (0..200).map(|i| format!("line {i}\n")).collect::<String>();
+    let mut f = Fixture::new(cx, &text);
+    let bar = f.view.read_with(&f.visual, |editor, _| {
+        super::scrollbar(
+            editor.bounds.unwrap(),
+            editor.total_rows,
+            px(editor.font_size + 8.),
+            editor.scroll_y,
+        )
+        .unwrap()
+    });
+    let from = point(bar.thumb.left() + px(2.), bar.thumb.top() + px(5.));
+    let to = point(bar.track.left() - px(80.), bar.track.bottom() + px(30.));
+    f.visual
+        .simulate_mouse_move(from, None, gpui::Modifiers::default());
+    f.visual
+        .simulate_mouse_down(from, gpui::MouseButton::Left, gpui::Modifiers::default());
+    f.visual.simulate_mouse_move(
+        to,
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    f.visual
+        .simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::default());
+    f.view.read_with(&f.visual, |editor, _| {
+        assert_eq!(editor.scroll_y, bar.max_scroll);
+        assert!(editor.scrollbar_drag.is_none());
+        assert_eq!(editor.document.buffer.text.cursor, 0);
+        assert!(!editor.document.dirty());
+    });
+}
+#[gpui::test]
+fn scrollbar_track_click_pages_to_clicked_position(cx: &mut TestAppContext) {
+    let text = (0..200).map(|i| format!("line {i}\n")).collect::<String>();
+    let mut f = Fixture::new(cx, &text);
+    let bar = f.view.read_with(&f.visual, |editor, _| {
+        super::scrollbar(
+            editor.bounds.unwrap(),
+            editor.total_rows,
+            px(editor.font_size + 8.),
+            editor.scroll_y,
+        )
+        .unwrap()
+    });
+    let target = point(
+        bar.track.left() + px(5.),
+        bar.track.top() + bar.track.size.height * 0.75,
+    );
+    f.visual
+        .simulate_mouse_down(target, gpui::MouseButton::Left, gpui::Modifiers::default());
+    f.visual
+        .simulate_mouse_up(target, gpui::MouseButton::Left, gpui::Modifiers::default());
+    assert!(f.view.read_with(&f.visual, |editor, _| editor.scroll_y
+        > bar.max_scroll * 0.5));
+}
+#[gpui::test]
+fn caret_click_after_partial_scroll_uses_visible_line(cx: &mut TestAppContext) {
+    let text = (0..200).map(|i| format!("line {i}\n")).collect::<String>();
+    let mut f = Fixture::new(cx, &text);
+    f.scroll(gpui::ScrollDelta::Pixels(point(px(0.), px(-25.))));
+    let bounds = f.visual.debug_bounds("editor-surface").unwrap();
+    let point = point(bounds.left() + px(65.), bounds.top() + px(20.));
+    f.visual
+        .simulate_mouse_down(point, gpui::MouseButton::Left, gpui::Modifiers::default());
+    f.visual
+        .simulate_mouse_up(point, gpui::MouseButton::Left, gpui::Modifiers::default());
+    f.visual.simulate_input("NEW ");
+    assert!(f.value().starts_with("line 0\nline 1\nNEW line 2\n"));
+}
+#[gpui::test]
+fn wrapped_lines_scroll_and_short_files_stay_at_zero(cx: &mut TestAppContext) {
+    let mut short = Fixture::new(cx, "one line");
+    short.scroll(gpui::ScrollDelta::Pixels(point(px(0.), px(-100.))));
+    assert_eq!(
+        short
+            .view
+            .read_with(&short.visual, |editor, _| editor.scroll_y),
+        px(0.)
+    );
+    let mut wrapped = Fixture::new(cx, &"long line ".repeat(2_000));
+    let view = wrapped.view.clone();
+    wrapped.visual.update(|window, cx| {
+        view.update(cx, |editor, cx| editor.command(Command::Wrap, window, cx))
+    });
+    wrapped.visual.run_until_parked();
+    wrapped.scroll(gpui::ScrollDelta::Pixels(point(px(0.), px(-100.))));
+    assert!(
+        wrapped
+            .view
+            .read_with(&wrapped.visual, |editor, _| editor.scroll_y > px(0.)
+                && editor.layout.first().unwrap().row.line == 1)
+    );
 }

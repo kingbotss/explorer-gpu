@@ -258,6 +258,7 @@ impl Render for DragFiles {
 }
 
 pub struct Explorer {
+    workspace_child: bool,
     secondary: bool,
     pane_mode: bool,
     other: Option<WeakEntity<Explorer>>,
@@ -335,6 +336,7 @@ impl Explorer {
             .collect();
         let active = settings.active.min(tabs.len() - 1);
         let mut this = Self {
+            workspace_child: false,
             secondary: false,
             pane_mode: false,
             other: None,
@@ -2483,8 +2485,6 @@ impl Explorer {
             .child(self.menu_button("Sort", "sort", MenuKind::Sort, cx))
             .child(self.menu_button("View", "list", MenuKind::View, cx))
             .child(self.button(Action::Terminal, "Terminal", "terminal", false, true, cx))
-            .child(self.button(Action::SearchHelp, "Filters", "search", false, true, cx))
-            .child(self.button(Action::Queue, "Queue", "copy", self.queue_visible, true, cx))
             .child(self.button(
                 Action::Undo,
                 "",
@@ -3534,15 +3534,6 @@ impl Explorer {
                 ),
             ],
             MenuKind::View => vec![
-                (Action::Split, "Dual panes", "preview", "", true),
-                (
-                    Action::Compare,
-                    "Compare folders…",
-                    "folder",
-                    "",
-                    !self.in_trash(),
-                ),
-                (Action::SearchHelp, "Search filters…", "search", "", true),
                 (
                     Action::FolderSizes,
                     "Calculate all folder sizes",
@@ -3736,6 +3727,9 @@ impl Explorer {
                                 })
                                 .when(action == Action::Grid, |d| {
                                     d.debug_selector(|| "menu-large-icons".to_owned())
+                                })
+                                .when(action == Action::Dark, |d| {
+                                    d.debug_selector(|| "menu-theme".into())
                                 })
                                 .when(action == Action::SortModified, |d| {
                                     d.debug_selector(|| "menu-sort-modified".to_owned())
@@ -4244,7 +4238,7 @@ impl Render for Explorer {
                 .absolute()
                 .inset_0(),
             )
-            .when(!self.pane_mode,|d|d.child(self.titlebar(cx)))
+            .when(!self.workspace_child,|d|d.child(self.titlebar(cx)))
             .child(self.tabstrip(cx))
             .child(self.navigation(cx))
             .child(self.toolbar(cx))
@@ -4372,6 +4366,8 @@ pub struct Workspace {
     right: Option<Entity<Explorer>>,
     split: bool,
     notice: Option<String>,
+    tools_open: bool,
+    tools_bounds: Option<Bounds<Pixels>>,
 }
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -4380,7 +4376,12 @@ impl Workspace {
             weak.update(cx, |workspace, cx| workspace.allow_close(cx))
                 .unwrap_or(true)
         });
-        let left = cx.new(|cx| Explorer::new(window, cx));
+        let left = cx.new(|cx| {
+            let mut view = Explorer::new(window, cx);
+            view.workspace_child = true;
+            view
+        });
+        cx.observe(&left, |_, _, cx| cx.notify()).detach();
         let split = left.read(cx).settings.split;
         cx.subscribe_in(&left, window, |this, _, _: &ExplorerEvent, window, cx| {
             this.toggle(window, cx)
@@ -4391,6 +4392,8 @@ impl Workspace {
             right: None,
             split: false,
             notice: None,
+            tools_open: false,
+            tools_bounds: None,
         };
         if split {
             workspace.toggle(window, cx);
@@ -4436,6 +4439,7 @@ impl Workspace {
             let right = cx.new(|cx| {
                 let mut view = Explorer::new(window, cx);
                 view.secondary = true;
+                view.workspace_child = true;
                 view.pane_mode = true;
                 view.tabs = vec![Tab::new(1_000_000, session::home())];
                 view.active = 0;
@@ -4447,6 +4451,7 @@ impl Workspace {
                 this.toggle(window, cx)
             })
             .detach();
+            cx.observe(&right, |_, _, cx| cx.notify()).detach();
             self.right = Some(right);
         }
         let peer = if self.split {
@@ -4484,75 +4489,255 @@ impl Workspace {
         self.left.clone()
     }
 }
+impl Workspace {
+    fn run_tool(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        self.tools_open = false;
+        if action == Action::Split {
+            self.toggle(window, cx);
+        } else {
+            let active = self.active(window, cx);
+            active.update(cx, |view, cx| view.perform(action, window, cx));
+        }
+        cx.notify();
+    }
+    fn tools_menu(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+        if !self.tools_open {
+            return None;
+        }
+        let active = self.active(window, cx);
+        let view = active.read(cx);
+        let p = view.palette();
+        let selected = !view.tab().selected.is_empty();
+        let normal = !view.in_trash();
+        let items = [
+            (
+                Action::Split,
+                if self.split {
+                    "Single pane"
+                } else {
+                    "Dual panes"
+                },
+                "preview",
+                true,
+                "workspace-split",
+            ),
+            (
+                Action::Compare,
+                "Compare folders…",
+                "folder",
+                normal,
+                "compare-folders",
+            ),
+            (
+                Action::CopyOther,
+                "Copy to other pane",
+                "copy",
+                self.split && selected && normal,
+                "copy-other",
+            ),
+            (
+                Action::MoveOther,
+                "Move to other pane",
+                "cut",
+                self.split && selected && normal,
+                "move-other",
+            ),
+            (
+                Action::BatchRename,
+                "Batch rename…",
+                "rename",
+                selected && normal,
+                "tools-batch-rename",
+            ),
+            (
+                Action::SearchHelp,
+                "Search filters…",
+                "search",
+                true,
+                "tools-search",
+            ),
+            (Action::Queue, "Transfer queue", "copy", true, "tools-queue"),
+        ];
+        Some(
+            div()
+                .id("workspace-tools-menu")
+                .debug_selector(|| "workspace-tools-menu".into())
+                .absolute()
+                .top(px(36.))
+                .right(px(10.))
+                .w(px(250.))
+                .py_1()
+                .rounded_lg()
+                .bg(rgb(p.bg))
+                .border_1()
+                .border_color(rgb(p.border))
+                .shadow_lg()
+                .occlude()
+                .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if this
+                        .tools_bounds
+                        .is_none_or(|bounds| !bounds.contains(&event.position))
+                    {
+                        this.tools_open = false;
+                        cx.notify();
+                    }
+                }))
+                .children(
+                    items
+                        .into_iter()
+                        .map(|(action, label, glyph, enabled, selector)| {
+                            div()
+                                .id(("tool-item", action as usize))
+                                .debug_selector(move || selector.into())
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .h(px(32.))
+                                .mx_1()
+                                .px_3()
+                                .rounded_md()
+                                .text_size(px(12.))
+                                .text_color(rgb(p.text))
+                                .child(icon(glyph, p.muted, 15.))
+                                .child(label)
+                                .when(!enabled, |d| d.opacity(0.35).cursor_default())
+                                .when(enabled, |d| {
+                                    d.cursor_pointer()
+                                        .hover(move |style| style.bg(rgb(p.hover)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.run_tool(action, window, cx)
+                                        }))
+                                })
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+}
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = self.active(window, cx);
+        let p = active.read(cx).palette();
+        let dark = active.read(cx).settings.dark;
+        let painter = cx.entity();
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0xf3f3f3))
+            .bg(rgb(p.bg))
+            .text_color(rgb(p.text))
+            .font_family(".AppleSystemUIFont")
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.tools_open && event.keystroke.key == "escape" {
+                    this.tools_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
+                    .debug_selector(|| "workspace-header".into())
                     .flex()
                     .items_center()
-                    .gap_4()
-                    .px_4()
-                    .h(px(38.))
+                    .h(px(36.))
                     .flex_shrink_0()
-                    .text_size(px(12.))
+                    .bg(rgb(p.surface))
+                    .child(div().w(px(84.)).flex_shrink_0())
+                    .child(item_icon("folder", 0xf4c249, 17.))
                     .child(
                         div()
-                            .id("workspace-split")
-                            .debug_selector(|| "workspace-split".into())
-                            .cursor_pointer()
-                            .child(if self.split {
-                                "Single pane"
-                            } else {
-                                "Dual panes"
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx))),
+                            .ml_2()
+                            .text_size(px(12.))
+                            .child(format!("File Explorer · {}", env!("CARGO_PKG_VERSION"))),
                     )
-                    .when(self.split, |d| {
-                        d.child(
-                            div()
-                                .id("copy-other")
-                                .debug_selector(|| "copy-other".into())
-                                .cursor_pointer()
-                                .child("Copy to other pane")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let active = this.active(window, cx);
-                                    active.update(cx, |view, cx| {
-                                        view.perform(Action::CopyOther, window, cx)
-                                    });
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("move-other")
-                                .cursor_pointer()
-                                .child("Move to other pane")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let active = this.active(window, cx);
-                                    active.update(cx, |view, cx| {
-                                        view.perform(Action::MoveOther, window, cx)
-                                    });
-                                })),
-                        )
-                    })
                     .child(
                         div()
-                            .id("compare-folders")
+                            .flex_1()
+                            .h_full()
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.start_window_move()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("workspace-tools")
+                            .debug_selector(|| "workspace-tools".into())
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .h(px(32.))
+                            .rounded_md()
                             .cursor_pointer()
-                            .child("Compare folders…")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let active = this.active(window, cx);
-                                active.update(cx, |view, cx| {
-                                    view.perform(Action::Compare, window, cx)
+                            .text_size(px(12.))
+                            .hover(move |style| style.bg(rgb(p.hover)))
+                            .child(icon("more", p.text, 17.))
+                            .child("Tools")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tools_open = !this.tools_open;
+                                cx.notify();
+                            }))
+                            .child(
+                                canvas(
+                                    |bounds, _, _| bounds,
+                                    move |_, bounds, _, cx| {
+                                        painter
+                                            .update(cx, |this, _| this.tools_bounds = Some(bounds))
+                                    },
+                                )
+                                .absolute()
+                                .inset_0(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("workspace-theme")
+                            .debug_selector(|| "workspace-theme".into())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .px_3()
+                            .h(px(32.))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(rgb(p.hover)))
+                            .child(icon("sun", if dark { p.accent } else { p.text }, 17.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.tools_open = false;
+                                this.left.update(cx, |view, cx| {
+                                    view.settings.dark = !dark;
+                                    view.save();
+                                    cx.notify();
                                 });
+                                if let Some(right) = &this.right {
+                                    right.update(cx, |view, cx| {
+                                        view.settings.dark = !dark;
+                                        cx.notify();
+                                    });
+                                }
+                                cx.notify();
                             })),
                     )
-                    .when_some(self.notice.clone(), |d, notice| d.child(notice)),
+                    .child(
+                        div()
+                            .id("workspace-help")
+                            .cursor_pointer()
+                            .px_3()
+                            .h(px(32.))
+                            .flex()
+                            .items_center()
+                            .child(icon("help", p.text, 17.))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.run_tool(Action::Help, window, cx)
+                            })),
+                    )
+                    .child(div().w(px(10.))),
             )
+            .when_some(self.notice.clone(), |d, notice| {
+                d.child(div().px_4().py_1().text_size(px(12.)).child(notice))
+            })
             .child(
                 div()
                     .flex()
@@ -4560,12 +4745,13 @@ impl Render for Workspace {
                     .min_h_0()
                     .child(div().flex_1().min_w_0().child(self.left.clone()))
                     .when(self.split, |d| {
-                        d.child(div().w(px(2.)).h_full().bg(rgb(0xc6d3e7)))
+                        d.child(div().w(px(2.)).h_full().bg(rgb(p.border)))
                             .when_some(self.right.clone(), |d, right| {
                                 d.child(div().flex_1().min_w_0().child(right))
                             })
                     }),
             )
+            .when_some(self.tools_menu(window, cx), |d, menu| d.child(menu))
     }
 }
 

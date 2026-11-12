@@ -927,7 +927,7 @@ fn search_filters_apply_to_local_metadata_and_recursive_results_are_not_name_fil
 }
 
 #[gpui::test]
-fn workspace_copy_button_transfers_to_other_pane_without_changing_source(cx: &mut TestAppContext) {
+fn workspace_tools_menu_transfers_to_other_pane_without_changing_source(cx: &mut TestAppContext) {
     let root = std::env::temp_dir().join(format!(
         "explorer-workspace-copy-{}-{}",
         std::process::id(),
@@ -964,6 +964,10 @@ fn workspace_copy_button_transfers_to_other_pane_without_changing_source(cx: &mu
         })
     });
     visual.run_until_parked();
+    let tools = visual.debug_bounds("workspace-tools").unwrap();
+    let tools_point = point(tools.left() + px(5.), tools.top() + px(5.));
+    visual.simulate_mouse_down(tools_point, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_up(tools_point, MouseButton::Left, Modifiers::default());
     let b = visual.debug_bounds("copy-other").unwrap();
     let point = point(b.left() + px(5.), b.top() + px(5.));
     visual.simulate_mouse_down(point, MouseButton::Left, Modifiers::default());
@@ -1101,4 +1105,80 @@ fn unexpected_view_release_cancels_without_joining_a_blocked_worker_on_ui_thread
     done_rx
         .recv_timeout(std::time::Duration::from_secs(1))
         .unwrap();
+}
+
+#[gpui::test]
+fn workspace_tools_are_beside_theme_and_comparison_is_only_inside_menu(cx: &mut TestAppContext) {
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let view = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    visual.run_until_parked();
+    let header = visual.debug_bounds("workspace-header").unwrap();
+    let tools = visual.debug_bounds("workspace-tools").unwrap();
+    let theme = visual.debug_bounds("workspace-theme").unwrap();
+    assert_eq!(header.size.height, px(36.));
+    assert!(tools.right() <= theme.left());
+    assert!(visual.debug_bounds("compare-folders").is_none());
+    assert!(visual.debug_bounds("workspace-split").is_none());
+    let p = point(tools.left() + px(5.), tools.top() + px(5.));
+    visual.simulate_mouse_down(p, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_up(p, MouseButton::Left, Modifiers::default());
+    assert!(visual.debug_bounds("compare-folders").is_some());
+    // A second click closes the same dropdown, without the outside-click handler reopening it.
+    visual.simulate_mouse_down(p, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_up(p, MouseButton::Left, Modifiers::default());
+    // GPUI 0.2.2 retains debug_bounds entries after their elements disappear.
+    assert!(!visual.read(|cx| view.read(cx).tools_open));
+    visual.simulate_click(p, Modifiers::default());
+    assert!(visual.read(|cx| view.read(cx).tools_open));
+    visual.simulate_click(
+        point(header.left() + px(100.), header.top() + px(10.)),
+        Modifiers::default(),
+    );
+    assert!(!visual.read(|cx| view.read(cx).tools_open));
+    visual.simulate_click(p, Modifiers::default());
+    visual.simulate_keystrokes("escape");
+    assert!(!visual.read(|cx| view.read(cx).tools_open));
+}
+#[gpui::test]
+fn workspace_tools_switch_panes_and_theme_stays_available_in_original_header(
+    cx: &mut TestAppContext,
+) {
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let view = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    visual.run_until_parked();
+    let initial = visual.read(|cx| view.read(cx).split);
+    let tools = visual.debug_bounds("workspace-tools").unwrap();
+    let p = point(tools.left() + px(5.), tools.top() + px(5.));
+    visual.simulate_mouse_down(p, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_up(p, MouseButton::Left, Modifiers::default());
+    let item = visual.debug_bounds("workspace-split").unwrap();
+    let p = point(item.left() + px(10.), item.top() + px(10.));
+    visual.simulate_mouse_down(p, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_up(p, MouseButton::Left, Modifiers::default());
+    assert_ne!(visual.read(|cx| view.read(cx).split), initial);
+    let before = visual.read(|cx| view.read(cx).left.read(cx).settings.dark);
+    let theme = visual.debug_bounds("workspace-theme").unwrap();
+    let p = point(theme.left() + px(5.), theme.top() + px(5.));
+    visual.simulate_mouse_down(p, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_up(p, MouseButton::Left, Modifiers::default());
+    assert_ne!(
+        visual.read(|cx| view.read(cx).left.read(cx).settings.dark),
+        before
+    );
+    assert_eq!(
+        visual.debug_bounds("workspace-header").unwrap().size.height,
+        px(36.)
+    );
+}
+#[gpui::test]
+fn legacy_view_menu_keeps_theme_and_view_items_without_workspace_commands(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let p = f.point("command-View");
+    f.click(p, Modifiers::default(), 1, false);
+    assert!(f.visual.debug_bounds("menu-large-icons").is_some());
+    assert!(f.visual.debug_bounds("menu-theme").is_some());
+    assert!(f.visual.debug_bounds("compare-folders").is_none());
+    assert!(f.visual.debug_bounds("workspace-split").is_none());
 }

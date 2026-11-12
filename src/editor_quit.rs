@@ -1,6 +1,6 @@
 //! Rust AppKit delegate hook: GPUI's normal quit cannot cancel unsaved edits.
 #![allow(unexpected_cfgs)] // objc 0.2 macros reference the historical cargo-clippy feature.
-use gpui::{AnyWindowHandle, App, AsyncApp, WindowId};
+use gpui::{App, AsyncApp, WindowId};
 use objc::{
     msg_send,
     runtime::{BOOL, Class, NO, Object, Sel, YES},
@@ -79,14 +79,14 @@ unsafe extern "C" fn should_terminate(
     2
 }
 pub fn continue_review(cx: &mut App) {
+    if !crate::app::can_quit(cx) {
+        reply(false);
+        return;
+    }
     let ignored = STATE.with(|state| state.borrow().ignored.clone());
     if crate::editor_window::review_quit(cx, &ignored) {
         reply(true);
     }
-}
-pub fn discard_and_continue(window: AnyWindowHandle, cx: &mut App) {
-    STATE.with(|state| state.borrow_mut().ignored.push(window.window_id()));
-    cx.defer(continue_review);
 }
 pub fn cancel_review() {
     reply(false);

@@ -4,7 +4,10 @@ mod editor_window;
 mod icons;
 mod input;
 mod jobs;
+mod json_tools;
 mod native;
+mod recovery_window;
+mod tools_window;
 use gpui::{prelude::*, *};
 actions!(
     explorer,
@@ -79,10 +82,11 @@ fn main() {
                     }),
                     ..Default::default()
                 },
-                |window, cx| cx.new(|cx| app::Explorer::new(window, cx)),
+                |window, cx| cx.new(|cx| app::Workspace::new(window, cx)),
             )
             .expect("Could not open the Explorer window");
             native::set_main_window_count(cx.windows().len());
+            recovery_window::startup(cx);
             cx.activate(true);
         });
 }

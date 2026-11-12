@@ -17,6 +17,16 @@ pub struct Session {
     pub grid: bool,
     pub preview: bool,
     pub dark: bool,
+    pub split: bool,
+    pub layouts: Vec<FolderLayout>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderLayout {
+    pub path: PathBuf,
+    pub sort: u8,
+    pub descending: bool,
+    pub grid: bool,
+    pub columns: [u16; 4],
 }
 impl Session {
     pub fn location() -> PathBuf {
@@ -25,7 +35,7 @@ impl Session {
     pub fn load(path: &Path) -> Self {
         let mut text = String::new();
         if fs::File::open(path)
-            .and_then(|f| f.take(65536).read_to_string(&mut text))
+            .and_then(|f| f.take(1024 * 1024).read_to_string(&mut text))
             .is_err()
         {
             return Self::default();
@@ -58,6 +68,28 @@ impl Session {
                 "grid" => s.grid = value == "1",
                 "preview" => s.preview = value == "1",
                 "dark" => s.dark = value == "1",
+                "split" => s.split = value == "1",
+                "layout" if s.layouts.len() < 128 => {
+                    let parts: Vec<_> = value.split_whitespace().collect();
+                    if parts.len() == 8 {
+                        if let Some(path) = decode_path(parts[0]).filter(|p| p.is_absolute()) {
+                            let mut columns = [260, 160, 110, 90];
+                            for (index, column) in columns.iter_mut().enumerate() {
+                                *column = parts[index + 4]
+                                    .parse::<u16>()
+                                    .unwrap_or(*column)
+                                    .clamp(64, 1000);
+                            }
+                            s.layouts.push(FolderLayout {
+                                path,
+                                sort: parts[1].parse::<u8>().unwrap_or(0).min(3),
+                                descending: parts[2] == "1",
+                                grid: parts[3] == "1",
+                                columns,
+                            });
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -82,6 +114,20 @@ impl Session {
         }
         for p in self.favorites.iter().take(128) {
             text.push_str(&format!("pin {}\n", encode_path(p)));
+        }
+        text.push_str(&format!("split {}\n", u8::from(self.split)));
+        for layout in self.layouts.iter().rev().take(128) {
+            text.push_str(&format!(
+                "layout {} {} {} {} {} {} {} {}\n",
+                encode_path(&layout.path),
+                layout.sort,
+                u8::from(layout.descending),
+                u8::from(layout.grid),
+                layout.columns[0],
+                layout.columns[1],
+                layout.columns[2],
+                layout.columns[3]
+            ));
         }
         let tmp = parent.join(format!(
             ".session-{}-{}",

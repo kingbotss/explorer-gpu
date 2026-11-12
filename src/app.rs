@@ -78,6 +78,9 @@ struct Tab {
     revision: u64,
     cancel: Arc<AtomicBool>,
     issue: Option<String>,
+    watch: Option<(PathBuf, explorer::watch::Watch)>,
+    watch_dirty: bool,
+    refreshed: Instant,
 }
 impl Tab {
     fn new(id: usize, path: PathBuf) -> Self {
@@ -96,6 +99,9 @@ impl Tab {
             revision: 0,
             cancel: Arc::new(AtomicBool::new(false)),
             issue: None,
+            watch: None,
+            watch_dirty: false,
+            refreshed: Instant::now(),
         }
     }
 }
@@ -135,7 +141,23 @@ struct Running {
     label: String,
     bytes: u64,
     worker: Option<std::thread::JoinHandle<()>>,
+    control: Arc<jobs::Control>,
 }
+struct Queued {
+    job: Job,
+    label: String,
+    cut_version: Option<i64>,
+}
+struct Conflict {
+    source: PathBuf,
+    target: PathBuf,
+    reply: Sender<jobs::ConflictChoice>,
+    all: bool,
+}
+enum ExplorerEvent {
+    Split,
+}
+impl EventEmitter<ExplorerEvent> for Explorer {}
 #[derive(Clone)]
 enum Modal {
     Create { parent: PathBuf, directory: bool },
@@ -144,6 +166,8 @@ enum Modal {
     DeleteTrash { items: Vec<TrashItem>, empty: bool },
     Properties(Vec<Entry>),
     Help,
+    BatchRename(Vec<PathBuf>),
+    SearchHelp,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -191,6 +215,14 @@ pub enum Action {
     SortSize,
     SortDirection,
     Quit,
+    Split,
+    CopyOther,
+    MoveOther,
+    Compare,
+    BatchRename,
+    SearchHelp,
+    Queue,
+    Retry,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuKind {
@@ -226,6 +258,19 @@ impl Render for DragFiles {
 }
 
 pub struct Explorer {
+    secondary: bool,
+    pane_mode: bool,
+    other: Option<WeakEntity<Explorer>>,
+    columns: [f32; 4],
+    resizing: Option<(usize, Pixels, f32)>,
+    queue: VecDeque<Queued>,
+    queue_visible: bool,
+    retry: Option<Job>,
+    conflict: Option<Conflict>,
+    batch_pattern: Entity<Input>,
+    batch_find: Entity<Input>,
+    batch_replace: Entity<Input>,
+    batch_start: Entity<Input>,
     folder_sizes: HashMap<PathBuf, SizeValue>,
     size_queue: VecDeque<PathBuf>,
     size_worker: Option<SizeWorker>,
@@ -270,6 +315,10 @@ impl Explorer {
         let address = cx.new(|cx| Input::new("Go to a folder…", cx));
         let search = cx.new(|cx| Input::new("Search this folder", cx));
         let field = cx.new(|cx| Input::new("Name", cx));
+        let batch_pattern = cx.new(|cx| Input::new("{name} {n:03}{ext}", cx));
+        let batch_find = cx.new(|cx| Input::new("Find in name (literal)", cx));
+        let batch_replace = cx.new(|cx| Input::new("Replace with", cx));
+        let batch_start = cx.new(|cx| Input::new("First number", cx));
         let (tx, rx) = mpsc::channel();
         let initial = std::env::args_os().nth(1).map(PathBuf::from);
         let paths = if let Some(p) = initial {
@@ -286,6 +335,19 @@ impl Explorer {
             .collect();
         let active = settings.active.min(tabs.len() - 1);
         let mut this = Self {
+            secondary: false,
+            pane_mode: false,
+            other: None,
+            columns: [260., 160., 110., 90.],
+            resizing: None,
+            queue: VecDeque::new(),
+            queue_visible: false,
+            retry: None,
+            conflict: None,
+            batch_pattern: batch_pattern.clone(),
+            batch_find: batch_find.clone(),
+            batch_replace: batch_replace.clone(),
+            batch_start: batch_start.clone(),
             folder_sizes: HashMap::new(),
             size_queue: VecDeque::new(),
             size_worker: None,
@@ -377,6 +439,18 @@ impl Explorer {
             }),
         );
         this.focus.focus(window);
+        for input in [&batch_pattern, &batch_find, &batch_replace, &batch_start] {
+            this.subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                |this, _, event, window, cx| match event {
+                    InputEvent::Submit => this.submit_modal(window, cx),
+                    InputEvent::Cancel => this.close_modal(window, cx),
+                    _ => cx.notify(),
+                },
+            ));
+        }
+        this.restore_layout();
         this.trace(&format!(
             "started executable={:?} system_double_click_ms={} activation_double_click_ms={}",
             std::env::current_exe().ok(),
@@ -405,6 +479,34 @@ impl Explorer {
         Palette::new(self.settings.dark)
     }
     fn save(&mut self) {
+        self.remember_layout();
+        #[cfg(not(test))]
+        {
+            let mut stored = Session::load(&Session::location());
+            if let Some(layout) = self
+                .settings
+                .layouts
+                .iter()
+                .find(|layout| layout.path == self.tab().path)
+                .cloned()
+            {
+                stored.layouts.retain(|old| old.path != layout.path);
+                stored.layouts.push(layout);
+                if stored.layouts.len() > 128 {
+                    stored.layouts.remove(0);
+                }
+            }
+            self.settings.layouts = stored.layouts.clone();
+            if self.secondary {
+                if let Err(error) = stored.save(&Session::location()) {
+                    self.notice = Some((format!("Could not save layout: {error}"), true));
+                }
+                return;
+            }
+        }
+        if self.secondary {
+            return;
+        }
         self.settings.tabs = self.tabs.iter().map(|t| t.path.clone()).collect();
         self.settings.active = self.active;
         #[cfg(not(test))]
@@ -412,10 +514,82 @@ impl Explorer {
             self.notice = Some((format!("Could not save preferences: {e}"), true));
         }
     }
+    fn remember_layout(&mut self) -> bool {
+        let layout = session::FolderLayout {
+            path: self.tab().path.clone(),
+            sort: match self.sort {
+                Sort::Name => 0,
+                Sort::Modified => 1,
+                Sort::Kind => 2,
+                Sort::Size => 3,
+            },
+            descending: self.descending,
+            grid: self.settings.grid,
+            columns: self.columns.map(|w| w as u16),
+        };
+        if self.settings.layouts.iter().find(|l| l.path == layout.path) == Some(&layout) {
+            return false;
+        }
+        self.settings.layouts.retain(|l| l.path != layout.path);
+        self.settings.layouts.push(layout);
+        if self.settings.layouts.len() > 128 {
+            self.settings.layouts.remove(0);
+        }
+        true
+    }
+    fn restore_layout(&mut self) {
+        #[cfg(not(test))]
+        {
+            self.settings.layouts = Session::load(&Session::location()).layouts;
+        }
+        if let Some(layout) = self
+            .settings
+            .layouts
+            .iter()
+            .find(|l| l.path == self.tab().path)
+            .cloned()
+        {
+            self.sort = match layout.sort {
+                1 => Sort::Modified,
+                2 => Sort::Kind,
+                3 => Sort::Size,
+                _ => Sort::Name,
+            };
+            self.descending = layout.descending;
+            self.settings.grid = layout.grid;
+            self.columns = layout.columns.map(|w| w as f32);
+        } else {
+            self.sort = Sort::Name;
+            self.descending = false;
+            self.columns = [260., 160., 110., 90.];
+        }
+    }
     fn load(&mut self, index: usize, recursive: bool, cx: &mut Context<Self>) {
         let hidden = self.settings.hidden;
         let tx = self.tx.clone();
+        let watches = self.tabs.iter().filter(|tab| tab.watch.is_some()).count();
+        let may_watch = index == self.active || watches < 12;
+        if index == self.active && watches >= 12 && self.tabs[index].watch.is_none() {
+            if let Some(other) = self
+                .tabs
+                .iter_mut()
+                .enumerate()
+                .find(|(i, tab)| *i != index && tab.watch.is_some())
+            {
+                other.1.watch = None;
+            }
+        }
         let tab = &mut self.tabs[index];
+        tab.refreshed = Instant::now();
+        tab.watch_dirty = false;
+        if may_watch
+            && tab.path != trash::home_root()
+            && tab.watch.as_ref().is_none_or(|(path, _)| *path != tab.path)
+        {
+            tab.watch = explorer::watch::Watch::new(&tab.path)
+                .ok()
+                .map(|watch| (tab.path.clone(), watch));
+        }
         tab.cancel.store(true, Ordering::Relaxed);
         tab.cancel = Arc::new(AtomicBool::new(false));
         tab.revision += 1;
@@ -431,7 +605,8 @@ impl Explorer {
             let result = if path == trash::home_root() {
                 trash::list(&cancel)
             } else if recursive {
-                fs::search(&path, &query, hidden, &cancel)
+                explorer::search::Query::parse(&query)
+                    .and_then(|query| explorer::search::search(&path, &query, hidden, &cancel))
             } else {
                 fs::list(&path, hidden, &cancel)
             };
@@ -482,12 +657,12 @@ impl Explorer {
             fs::sort(&mut self.tab_mut().entries, sort, descending);
         }
         let tab = self.tab();
-        let q = tab.query.to_lowercase();
+        let query = explorer::search::Query::parse(&tab.query).ok();
         self.visible = tab
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| q.is_empty() || e.name.to_lowercase().contains(&q))
+            .filter(|(_, e)| tab.recursive || query.as_ref().is_none_or(|q| q.metadata_matches(e)))
             .map(|(i, _)| i)
             .collect();
         let existing: HashSet<_> = self
@@ -513,9 +688,13 @@ impl Explorer {
             self.tab_mut().cursor = None;
         }
         self.update_preview(cx);
+        if self.remember_layout() {
+            self.save();
+        }
         cx.notify();
     }
     fn navigate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.remember_layout();
         self.trace(&format!("navigate {:?}", path));
         self.cancel_sizes();
         self.folder_sizes.clear();
@@ -538,6 +717,7 @@ impl Explorer {
         tab.query.clear();
         tab.recursive = false;
         tab.issue = None;
+        self.restore_layout();
         self.visible.clear();
         self.scroll = UniformListScrollHandle::new();
         self.preview_path = None;
@@ -576,7 +756,9 @@ impl Explorer {
         self.cancel_sizes();
         self.folder_sizes.clear();
         self.preview_path = None;
+        self.remember_layout();
         self.active = index;
+        self.restore_layout();
         self.menu = None;
         self.editing_address = false;
         let query = self.tab().query.clone();
@@ -995,8 +1177,8 @@ impl Explorer {
         for event in events {
             match event {
                 JobEvent::Progress { label, bytes } => {
+                    let _ = label;
                     if let Some(r) = &mut self.running {
-                        r.label = label;
                         r.bytes = bytes;
                     }
                     cx.notify();
@@ -1007,7 +1189,12 @@ impl Explorer {
                     summary,
                     remaining_undo,
                     remaining_cut,
+                    retry,
                 } => {
+                    if retry.is_some() {
+                        self.retry = retry;
+                    }
+                    self.conflict = None;
                     let cut_version = self
                         .running
                         .take()
@@ -1040,42 +1227,107 @@ impl Explorer {
                     self.load(self.active, self.tab().recursive, cx);
                     cx.notify();
                 }
+                JobEvent::Conflict {
+                    source,
+                    target,
+                    reply,
+                } => {
+                    self.conflict = Some(Conflict {
+                        source,
+                        target,
+                        reply,
+                        all: false,
+                    });
+                    cx.notify();
+                }
             }
         }
-        if self.last_refresh.elapsed() > Duration::from_secs(3)
-            && !self.clicks.is_interacting(Instant::now())
-            && !self.tab().loading
-            && !self.tab().recursive
-            && self.modal.is_none()
-            && self.running.is_none()
-        {
-            self.load(self.active, false, cx);
+        for tab in &mut self.tabs {
+            if tab.watch.as_ref().is_some_and(|(_, watch)| watch.changed()) {
+                tab.watch_dirty = true;
+                tab.watch = None;
+            }
+        }
+        if !self.clicks.is_interacting(Instant::now()) && self.modal.is_none() {
+            let refresh: Vec<_> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, tab)| {
+                    !tab.loading
+                        && !tab.recursive
+                        && (tab.watch_dirty && tab.refreshed.elapsed() > Duration::from_millis(250)
+                            || tab.refreshed.elapsed() > Duration::from_secs(4))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for index in refresh {
+                self.load(index, false, cx);
+            }
+        }
+        if self.running.is_none() {
+            if let Some(queued) = self.queue.pop_front() {
+                self.launch(queued, cx);
+            }
         }
     }
     fn start(&mut self, job: Job, label: &str, cx: &mut Context<Self>) {
+        let label = if let Job::Transfer {
+            paths, destination, ..
+        } = &job
+        {
+            format!("{label}: {} items → {}", paths.len(), destination.display())
+        } else {
+            label.into()
+        };
+        let cut_version =
+            matches!(&job, Job::Transfer { paths,cut: true, .. } if self.cut && *paths==self.clipboard).then_some(self.clipboard_version);
+        let queued = Queued {
+            job,
+            label,
+            cut_version,
+        };
         if self.running.is_some() {
-            self.notice = Some((
-                "Wait for the current operation to finish, or cancel it.".into(),
-                true,
-            ));
+            self.queue.push_back(queued);
+            self.queue_visible = true;
             cx.notify();
             return;
         }
-        let cut_clipboard_version =
-            matches!(&job, Job::Transfer { cut: true, .. }).then_some(self.clipboard_version);
+        self.launch(queued, cx);
+    }
+    fn launch(&mut self, queued: Queued, cx: &mut Context<Self>) {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = cancel.clone();
-        let worker = std::thread::spawn(move || jobs::run(job, worker_cancel, tx));
+        let control = Arc::new(jobs::Control::new(cancel.clone(), true));
+        let worker_control = control.clone();
+        let worker =
+            std::thread::spawn(move || jobs::run_controlled(queued.job, worker_control, tx));
         self.running = Some(Running {
-            cut_clipboard_version,
+            cut_clipboard_version: queued.cut_version,
             cancel,
             rx,
-            label: label.into(),
+            label: queued.label,
             bytes: 0,
             worker: Some(worker),
+            control,
         });
         cx.notify();
+    }
+    fn batch_plan(&self, cx: &App) -> std::io::Result<Vec<explorer::batch::Rename>> {
+        let Some(Modal::BatchRename(paths)) = &self.modal else {
+            return Ok(vec![]);
+        };
+        explorer::batch::plan(
+            paths,
+            &explorer::batch::Rules {
+                pattern: self.batch_pattern.read(cx).value().to_owned(),
+                find: self.batch_find.read(cx).value().to_owned(),
+                replacement: self.batch_replace.read(cx).value().to_owned(),
+                start: self.batch_start.read(cx).value().parse().map_err(|_| {
+                    std::io::Error::other("First number must be a nonnegative integer.")
+                })?,
+            },
+        )
     }
     fn result(&mut self, result: std::io::Result<()>, cx: &mut Context<Self>) {
         if let Err(e) = result {
@@ -1151,6 +1403,19 @@ impl Explorer {
             }
             Modal::Trash(paths) => Job::Trash(paths),
             Modal::DeleteTrash { items, .. } => Job::DeleteTrash(items),
+            Modal::BatchRename(_) => match self.batch_plan(cx) {
+                Ok(plan) if !plan.is_empty() => Job::BatchRename(plan),
+                Ok(_) => {
+                    self.modal_error = Some("The preview contains no changes.".into());
+                    cx.notify();
+                    return;
+                }
+                Err(error) => {
+                    self.modal_error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            },
             _ => {
                 self.close_modal(window, cx);
                 return;
@@ -1227,12 +1492,10 @@ impl Explorer {
         if self.running.is_some()
             && matches!(
                 action,
-                Action::Paste
-                    | Action::RestoreTrash
+                Action::RestoreTrash
                     | Action::RestoreTrashTo
                     | Action::DeleteForever
                     | Action::EmptyTrash
-                    | Action::Duplicate
                     | Action::NewFolder
                     | Action::NewFile
                     | Action::Rename
@@ -1258,6 +1521,8 @@ impl Explorer {
                     | Action::Paste
                     | Action::Compress
                     | Action::Extract
+                    | Action::BatchRename
+                    | Action::MoveOther
             )
         {
             self.notice = Some(("Restore or delete items from Trash.".into(), true));
@@ -1266,6 +1531,74 @@ impl Explorer {
         }
         let paths = self.selected();
         match action {
+            Action::Split => cx.emit(ExplorerEvent::Split),
+            Action::CopyOther | Action::MoveOther => {
+                if let Some(peer) = self.other.as_ref().and_then(|p| p.upgrade()) {
+                    let target = peer.read(cx).tab().path.clone();
+                    if target == trash::home_root() {
+                        self.notice = Some((
+                            "Choose a normal destination folder in the other pane.".into(),
+                            true,
+                        ));
+                    } else if !paths.is_empty() {
+                        self.start(
+                            Job::Transfer {
+                                paths,
+                                destination: target,
+                                cut: action == Action::MoveOther,
+                            },
+                            if action == Action::MoveOther {
+                                "Moving to other pane"
+                            } else {
+                                "Copying to other pane"
+                            },
+                            cx,
+                        );
+                    }
+                } else {
+                    self.notice = Some(("Enable dual panes first.".into(), true));
+                }
+            }
+            Action::Compare => {
+                if let Some(peer) = self.other.as_ref().and_then(|p| p.upgrade()) {
+                    let target = peer.read(cx).tab().path.clone();
+                    crate::tools_window::compare(self.tab().path.clone(), target, cx);
+                } else {
+                    let root = self.tab().path.clone();
+                    let picker = cx.prompt_for_paths(PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: false,
+                        prompt: Some("Compare with this folder".into()),
+                    });
+                    cx.spawn(async move |_, cx| {
+                        if let Ok(Ok(Some(paths))) = picker.await {
+                            if let Some(other) = paths.into_iter().next() {
+                                let _ =
+                                    cx.update(|cx| crate::tools_window::compare(root, other, cx));
+                            }
+                        }
+                    })
+                    .detach();
+                }
+            }
+            Action::BatchRename => {
+                if !paths.is_empty() {
+                    self.batch_pattern
+                        .update(cx, |input, cx| input.set("{name} {n:03}{ext}", cx));
+                    self.batch_start.update(cx, |input, cx| input.set("1", cx));
+                    self.show_modal(Modal::BatchRename(paths), "", window, cx);
+                    self.batch_pattern
+                        .update(cx, |input, cx| input.activate(window, cx));
+                }
+            }
+            Action::SearchHelp => self.show_modal(Modal::SearchHelp, "", window, cx),
+            Action::Queue => self.queue_visible = !self.queue_visible,
+            Action::Retry => {
+                if let Some(job) = self.retry.take() {
+                    self.start(job, "Retrying failed items", cx);
+                }
+            }
             Action::RestoreTrash | Action::RestoreTrashTo => match self.trash_items(false) {
                 Ok(items) if !items.is_empty() => {
                     if action == Action::RestoreTrash
@@ -1604,9 +1937,20 @@ impl Explorer {
             }
             Action::Help => self.show_modal(Modal::Help, "", window, cx),
             Action::Quit => {
-                if self.running.is_some() {
+                if self.running.is_some()
+                    || !self.queue.is_empty()
+                    || self
+                        .other
+                        .as_ref()
+                        .and_then(|peer| peer.upgrade())
+                        .is_some_and(|peer| {
+                            let other = peer.read(cx);
+                            other.running.is_some() || !other.queue.is_empty()
+                        })
+                {
                     self.notice = Some((
-                        "An operation is running. Finish or cancel it before quitting.".into(),
+                        "Transfers are running or queued. Finish or cancel them before quitting."
+                            .into(),
                         true,
                     ));
                 } else {
@@ -2073,12 +2417,14 @@ impl Explorer {
             .child(label.to_owned())
             .child(icon("down", p.muted, 10.))
     }
-    fn toolbar(&self, cx: &mut Context<Self>) -> Div {
+    fn toolbar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = self.palette();
         let n = self.tab().selected.len();
         let idle = self.running.is_none();
         if self.in_trash() {
             return div()
+                .id("pane-commands")
+                .overflow_x_scroll()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -2133,6 +2479,8 @@ impl Explorer {
         }
         let separator = || div().h(px(22.)).w(px(1.)).bg(rgb(p.border)).mx_2();
         div()
+            .id("pane-commands")
+            .overflow_x_scroll()
             .flex()
             .items_center()
             .gap_1()
@@ -2146,13 +2494,15 @@ impl Explorer {
             .child(separator())
             .child(self.button(Action::Cut, "", "cut", false, n > 0, cx))
             .child(self.button(Action::Copy, "", "copy", false, n > 0, cx))
-            .child(self.button(Action::Paste, "", "paste", false, idle, cx))
+            .child(self.button(Action::Paste, "", "paste", false, true, cx))
             .child(self.button(Action::Rename, "", "rename", false, n == 1 && idle, cx))
             .child(self.button(Action::Trash, "", "trash", false, n > 0 && idle, cx))
             .child(separator())
             .child(self.menu_button("Sort", "sort", MenuKind::Sort, cx))
             .child(self.menu_button("View", "list", MenuKind::View, cx))
             .child(self.button(Action::Terminal, "Terminal", "terminal", false, true, cx))
+            .child(self.button(Action::SearchHelp, "Filters", "search", false, true, cx))
+            .child(self.button(Action::Queue, "Queue", "copy", self.queue_visible, true, cx))
             .child(self.button(
                 Action::Undo,
                 "",
@@ -2418,8 +2768,9 @@ impl Explorer {
     }
     fn column_header(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
-        let column = |label: &'static str, sort: Sort, width: Option<f32>| {
+        let column = |label: &'static str, sort: Sort, index: usize| {
             div()
+                .relative()
                 .id(label)
                 .flex()
                 .items_center()
@@ -2429,8 +2780,8 @@ impl Explorer {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(p.muted))
                 .cursor_pointer()
-                .when_some(width, |d, w| d.w(px(w)).flex_shrink_0())
-                .when(width.is_none(), |d| d.flex_1().min_w_0())
+                .w(px(self.columns[index]))
+                .flex_shrink_0()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.sort == sort {
                         this.descending = !this.descending;
@@ -2452,6 +2803,26 @@ impl Explorer {
                     this.rebuild(cx);
                 }))
                 .child(label)
+                .child(
+                    div()
+                        .id(("column-resize", index))
+                        .debug_selector(move || format!("column-resize-{index}"))
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .h_full()
+                        .w(px(7.))
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                this.resizing = Some((index, e.position.x, this.columns[index]));
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .on_click(|_, _, cx| cx.stop_propagation()),
+                )
                 .when(self.sort == sort, |d| {
                     d.child(icon(
                         if self.descending { "down" } else { "up" },
@@ -2464,16 +2835,17 @@ impl Explorer {
             .flex()
             .items_center()
             .h(px(32.))
-            .px_6()
+            .px_2()
+            .min_w(px(self.columns.iter().sum::<f32>() + 64.))
             .gap_4()
             .flex_shrink_0()
             .bg(rgb(p.surface))
             .border_y_1()
             .border_color(rgb(p.border))
-            .child(column("Name", Sort::Name, None))
-            .child(column("Date modified (UTC)", Sort::Modified, Some(139.)))
-            .child(column("Type", Sort::Kind, Some(100.)))
-            .child(column("Size", Sort::Size, Some(72.)))
+            .child(column("Name", Sort::Name, 0))
+            .child(column("Date modified (UTC)", Sort::Modified, 1))
+            .child(column("Type", Sort::Kind, 2))
+            .child(column("Size", Sort::Size, 3))
     }
     fn file_row(&self, index: usize, grid: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette();
@@ -2677,8 +3049,8 @@ impl Explorer {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .flex_1()
-                        .min_w_0()
+                        .w(px(self.columns[0]))
+                        .flex_shrink_0()
                         .child(item_icon(e.icon(), color, 20.))
                         .child(
                             div()
@@ -2693,7 +3065,7 @@ impl Explorer {
                 )
                 .child(
                     div()
-                        .w(px(139.))
+                        .w(px(self.columns[1]))
                         .flex_shrink_0()
                         .text_size(px(11.))
                         .text_color(rgb(p.muted))
@@ -2701,7 +3073,7 @@ impl Explorer {
                 )
                 .child(
                     div()
-                        .w(px(100.))
+                        .w(px(self.columns[2]))
                         .flex_shrink_0()
                         .text_size(px(11.))
                         .text_color(rgb(p.muted))
@@ -2712,7 +3084,7 @@ impl Explorer {
                 )
                 .child(
                     div()
-                        .w(px(72.))
+                        .w(px(self.columns[3]))
                         .flex_shrink_0()
                         .text_size(px(11.))
                         .text_color(rgb(p.muted))
@@ -2728,6 +3100,7 @@ impl Explorer {
         let rows = if grid { count.div_ceil(4) } else { count };
         div()
             .id("files-area")
+            .overflow_x_scroll()
             .debug_selector(|| "files-area".to_owned())
             .flex()
             .flex_col()
@@ -2802,6 +3175,9 @@ impl Explorer {
                         }),
                     )
                     .track_scroll(self.scroll.clone())
+                    .when(!grid, |list| {
+                        list.min_w(px(self.columns.iter().sum::<f32>() + 64.))
+                    })
                     .flex_1()
                     .min_h_0()
                     .w_full(),
@@ -3079,6 +3455,25 @@ impl Explorer {
                     }),
             )
     }
+    fn activity(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        div().flex().flex_col().flex_shrink_0()
+            .when_some(self.running.as_ref(),|d,r|d.child(div().flex().items_center().gap_2().px_4().py_2().bg(rgb(p.selected))
+                .child(format!("{} · {} transferred · {} queued{}",r.label,fs::human_size(r.bytes),self.queue.len(),if r.control.paused.load(Ordering::Relaxed){" · Paused"}else{""}))
+                .child(div().flex_1())
+                .child(div().id("pause-operation").cursor_pointer().px_3().py_1().rounded_md().bg(rgb(p.bg)).child(if r.control.paused.load(Ordering::Relaxed){"Resume"}else{"Pause"}).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=&this.running{r.control.paused.fetch_xor(true,Ordering::Relaxed);}cx.notify();})))
+                .child(div().id("cancel-operation").cursor_pointer().px_3().py_1().rounded_md().bg(rgb(p.bg)).child("Cancel").on_click(cx.listener(|this,_,_,cx|{if let Some(r)=&mut this.running{r.cancel.store(true,Ordering::Relaxed);r.label="Cancelling…".into();}cx.notify();})))
+            ))
+            .when(self.retry.is_some(),|d|d.child(self.button(Action::Retry,"Retry failed items","refresh",false,true,cx)))
+            .when(self.queue_visible&&!self.queue.is_empty(),|d|d.child(div().id("transfer-queue").max_h(px(140.)).overflow_y_scroll().px_4().bg(rgb(p.surface)).children(self.queue.iter().enumerate().map(|(index,queued)|div().flex().items_center().gap_3().py_1().child(format!("{}. {}",index+1,queued.label)).child(div().flex_1()).child(div().id(("remove-job",index)).cursor_pointer().child("Remove").on_click(cx.listener(move|this,_,_,cx|{this.queue.remove(index);cx.notify();})))))))
+            .when_some(self.conflict.as_ref(),|d,conflict|d.child(div().id("transfer-conflict").flex().flex_col().gap_2().p_3().bg(rgb(p.surface)).border_1().border_color(rgb(p.accent))
+                .child("Destination already exists")
+                .child(format!("Source: {}",conflict.source.display())).child(format!("Destination: {}",conflict.target.display()))
+                .child("Replace moves the old destination to Trash. Folder replacement replaces the whole folder.")
+                .child(div().id("conflict-all").debug_selector(||"conflict-all".into()).cursor_pointer().child(if conflict.all{"☑ Apply to all conflicts in this transfer"}else{"☐ Apply to all conflicts in this transfer"}).on_click(cx.listener(|this,_,_,cx|{if let Some(conflict)=&mut this.conflict{conflict.all=!conflict.all;}cx.notify();})))
+                .child(div().flex().gap_3().children([(jobs::ConflictAction::Replace,"Replace"),(jobs::ConflictAction::Skip,"Skip"),(jobs::ConflictAction::KeepBoth,"Keep Both")].into_iter().map(|(action,label)|div().id(label).debug_selector(move||format!("conflict-{label}")).cursor_pointer().px_3().py_1().rounded_md().bg(rgb(p.selected)).child(label).on_click(cx.listener(move|this,_,_,cx|{if let Some(conflict)=this.conflict.take(){let _=conflict.reply.send(jobs::ConflictChoice{action,all:conflict.all});}cx.notify();}))))))
+            )
+    }
     fn status(&self) -> Div {
         let p = self.palette();
         let count = self.tab().selected.len();
@@ -3157,6 +3552,15 @@ impl Explorer {
                 ),
             ],
             MenuKind::View => vec![
+                (Action::Split, "Dual panes", "preview", "", true),
+                (
+                    Action::Compare,
+                    "Compare folders…",
+                    "folder",
+                    "",
+                    !self.in_trash(),
+                ),
+                (Action::SearchHelp, "Search filters…", "search", "", true),
                 (
                     Action::FolderSizes,
                     "Calculate all folder sizes",
@@ -3242,7 +3646,7 @@ impl Explorer {
             MenuKind::Background => vec![
                 (Action::NewFolder, "New folder", "plus", "⇧⌘N", idle),
                 (Action::NewFile, "New file", "file", "", idle),
-                (Action::Paste, "Paste", "paste", "⌘V", idle),
+                (Action::Paste, "Paste", "paste", "⌘V", true),
                 (
                     Action::Undo,
                     "Undo last operation",
@@ -3256,6 +3660,21 @@ impl Explorer {
                 (Action::Properties, "Folder properties", "info", "⌘I", true),
             ],
             MenuKind::Selection => vec![
+                (Action::BatchRename, "Batch rename…", "rename", "", n > 0),
+                (
+                    Action::CopyOther,
+                    "Copy to other pane",
+                    "copy",
+                    "",
+                    n > 0 && self.other.is_some(),
+                ),
+                (
+                    Action::MoveOther,
+                    "Move to other pane",
+                    "cut",
+                    "",
+                    n > 0 && self.other.is_some(),
+                ),
                 (Action::Open, "Open", "folder", "↵", n > 0),
                 (
                     Action::EditText,
@@ -3275,7 +3694,7 @@ impl Explorer {
                 (Action::Terminal, "Open in Terminal", "terminal", "", true),
                 (Action::Copy, "Copy", "copy", "⌘C", n > 0),
                 (Action::Cut, "Cut", "cut", "⌘X", n > 0),
-                (Action::Paste, "Paste", "paste", "⌘V", idle),
+                (Action::Paste, "Paste", "paste", "⌘V", true),
                 (Action::Rename, "Rename", "rename", "F2", n == 1 && idle),
                 (Action::Duplicate, "Duplicate", "copy", "⌘D", n > 0 && idle),
                 (
@@ -3441,10 +3860,65 @@ impl Explorer {
                 ),
                 "Done",
             ),
+            Modal::BatchRename(_) => (
+                "Batch rename",
+                "Preview every change before applying. Existing names are never overwritten.",
+                "Apply renames",
+            ),
+            Modal::SearchHelp => (
+                "Search filters",
+                "Type a query, then press Enter to search subfolders.",
+                "Done",
+            ),
         };
         let input = matches!(modal, Modal::Create { .. } | Modal::Rename(_));
         let mut content = div().flex().flex_col().gap_3();
         match modal {
+            Modal::BatchRename(_) => {
+                content = content
+                    .child("Pattern: {name}, {ext}, {n}, {n:03}, {date} (modified date in UTC)")
+                    .child(self.batch_pattern.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(div().flex_1().child(self.batch_find.clone()))
+                            .child(div().flex_1().child(self.batch_replace.clone()))
+                            .child(div().w(px(90.)).child(self.batch_start.clone())),
+                    );
+                content = match self.batch_plan(cx) {
+                    Ok(plan) => content
+                        .child(format!("{} items will change", plan.len()))
+                        .child(
+                            div()
+                                .id("rename-preview")
+                                .debug_selector(|| "rename-preview".into())
+                                .max_h(px(280.))
+                                .overflow_y_scroll()
+                                .children(plan.iter().map(|item| {
+                                    div().text_size(px(12.)).py_1().child(format!(
+                                        "{}  →  {}",
+                                        item.from.file_name().unwrap_or_default().to_string_lossy(),
+                                        item.to.file_name().unwrap_or_default().to_string_lossy()
+                                    ))
+                                })),
+                        ),
+                    Err(error) => {
+                        content.child(div().text_color(rgb(0xd76868)).child(error.to_string()))
+                    }
+                };
+            }
+            Modal::SearchHelp => {
+                content=content.children([
+                "report — filenames containing report",
+                "name:report ext:pdf,txt min:10KB max:20MB",
+                "content:\"invoice paid\" ext:txt,json,html",
+                "after:2026-01-01 before:2026-12-31",
+                "Filters combine. Names/content ignore case. Dates use UTC.",
+                "Content search reads UTF-8/UTF-16 text up to 16 MB per file; links are not followed.",
+                "Subfolder searches stop at 10,000 matches and can be cancelled by clearing search.",
+            ].into_iter().map(|text|div().text_size(px(12.)).child(text)));
+            }
             Modal::Create { parent, .. } => {
                 content = content.child(
                     div()
@@ -3714,7 +4188,7 @@ impl Render for Explorer {
             .flex()
             .flex_col()
             .size_full()
-            .min_w(px(940.))
+            .min_w(px(if self.pane_mode{420.}else{940.}))
             .bg(rgb(p.bg))
             .text_color(rgb(p.text))
             .text_size(px(13.))
@@ -3762,6 +4236,8 @@ impl Render for Explorer {
                             if phase == DispatchPhase::Capture
                                 && event.pressed_button == Some(MouseButton::Left)
                             {
+                                let resized=motion_view.update(cx,|this,cx|{if let Some((index,start,width))=this.resizing{this.columns[index]=(width+f32::from(event.position.x-start)).clamp(64.,1000.);cx.notify();true}else{false}}).unwrap_or(false);
+                                if resized{cx.stop_propagation();return;}
                                 let suppress = motion_view
                                     .update(cx, |this, _| {
                                         this.clicks.suppress_drag_motion((
@@ -3778,7 +4254,7 @@ impl Render for Explorer {
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture && event.button == MouseButton::Left
                             {
-                                let _ = pointer_view.update(cx, |this, _| this.clicks.release());
+                                let _ = pointer_view.update(cx, |this, _| {this.clicks.release();if this.resizing.take().is_some(){this.save();}});
                             }
                         });
                     },
@@ -3786,7 +4262,7 @@ impl Render for Explorer {
                 .absolute()
                 .inset_0(),
             )
-            .child(self.titlebar(cx))
+            .when(!self.pane_mode,|d|d.child(self.titlebar(cx)))
             .child(self.tabstrip(cx))
             .child(self.navigation(cx))
             .child(self.toolbar(cx))
@@ -3796,7 +4272,7 @@ impl Render for Explorer {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(self.sidebar(cx))
+                    .when(!self.pane_mode,|d|d.child(self.sidebar(cx)))
                     .child(self.files(cx))
                     .when(self.settings.preview, |d| d.child(self.preview(cx))),
             )
@@ -3849,41 +4325,7 @@ impl Render for Explorer {
                         ),
                 )
             })
-            .when_some(self.running.as_ref(), |d, r| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .px_4()
-                        .py_2()
-                        .bg(rgb(p.selected))
-                        .child(icon("copy", p.accent, 16.))
-                        .child(format!(
-                            "{} · {} transferred",
-                            r.label,
-                            fs::human_size(r.bytes)
-                        ))
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .id("cancel-operation")
-                                .cursor_pointer()
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgb(p.bg))
-                                .child("Cancel")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(r) = &mut this.running {
-                                        r.cancel.store(true, Ordering::Relaxed);
-                                        r.label = "Cancelling after the current step…".into();
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
+            .child(self.activity(cx))
             .child(self.status())
             .when_some(self.context_menu(window, cx), |d, menu| d.child(menu))
             .when_some(self.modal(cx), |d, modal| d.child(modal))
@@ -3935,4 +4377,220 @@ fn detail(label: &str, value: String, p: Palette) -> Div {
                 .child(label.to_owned()),
         )
         .child(div().flex_1().min_w_0().child(value))
+}
+
+pub struct Workspace {
+    left: Entity<Explorer>,
+    right: Option<Entity<Explorer>>,
+    split: bool,
+    notice: Option<String>,
+}
+impl Workspace {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let left = cx.new(|cx| Explorer::new(window, cx));
+        let split = left.read(cx).settings.split;
+        cx.subscribe_in(&left, window, |this, _, _: &ExplorerEvent, window, cx| {
+            this.toggle(window, cx)
+        })
+        .detach();
+        let mut workspace = Self {
+            left,
+            right: None,
+            split: false,
+            notice: None,
+        };
+        if split {
+            workspace.toggle(window, cx);
+        }
+        workspace
+    }
+    fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.split
+            && self.right.as_ref().is_some_and(|right| {
+                let right = right.read(cx);
+                right.running.is_some() || !right.queue.is_empty()
+            })
+        {
+            self.notice =
+                Some("Finish or cancel the other pane's transfers before hiding it.".into());
+            cx.notify();
+            return;
+        }
+        self.split = !self.split;
+        if self.split && self.right.is_none() {
+            let right = cx.new(|cx| {
+                let mut view = Explorer::new(window, cx);
+                view.secondary = true;
+                view.pane_mode = true;
+                view.tabs = vec![Tab::new(1_000_000, session::home())];
+                view.active = 0;
+                view.next_tab = 1_000_001;
+                view.load(0, false, cx);
+                view
+            });
+            cx.subscribe_in(&right, window, |this, _, _: &ExplorerEvent, window, cx| {
+                this.toggle(window, cx)
+            })
+            .detach();
+            self.right = Some(right);
+        }
+        let peer = if self.split {
+            self.right.as_ref().map(|right| right.downgrade())
+        } else {
+            None
+        };
+        self.left.update(cx, |left, cx| {
+            left.pane_mode = self.split;
+            left.other = peer;
+            left.settings.split = self.split;
+            left.save();
+            cx.notify();
+        });
+        if let Some(right) = &self.right {
+            right.update(cx, |right, cx| {
+                right.other = if self.split {
+                    Some(self.left.downgrade())
+                } else {
+                    None
+                };
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+    fn active(&self, window: &Window, cx: &App) -> Entity<Explorer> {
+        if self.split {
+            if let Some(right) = &self.right {
+                if right.read(cx).focus.contains_focused(window, cx) {
+                    return right.clone();
+                }
+            }
+        }
+        self.left.clone()
+    }
+}
+impl Render for Workspace {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(0xf3f3f3))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .px_4()
+                    .h(px(38.))
+                    .flex_shrink_0()
+                    .text_size(px(12.))
+                    .child(
+                        div()
+                            .id("workspace-split")
+                            .debug_selector(|| "workspace-split".into())
+                            .cursor_pointer()
+                            .child(if self.split {
+                                "Single pane"
+                            } else {
+                                "Dual panes"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx))),
+                    )
+                    .when(self.split, |d| {
+                        d.child(
+                            div()
+                                .id("copy-other")
+                                .debug_selector(|| "copy-other".into())
+                                .cursor_pointer()
+                                .child("Copy to other pane")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let active = this.active(window, cx);
+                                    active.update(cx, |view, cx| {
+                                        view.perform(Action::CopyOther, window, cx)
+                                    });
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("move-other")
+                                .cursor_pointer()
+                                .child("Move to other pane")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let active = this.active(window, cx);
+                                    active.update(cx, |view, cx| {
+                                        view.perform(Action::MoveOther, window, cx)
+                                    });
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("compare-folders")
+                            .cursor_pointer()
+                            .child("Compare folders…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let active = this.active(window, cx);
+                                active.update(cx, |view, cx| {
+                                    view.perform(Action::Compare, window, cx)
+                                });
+                            })),
+                    )
+                    .when_some(self.notice.clone(), |d, notice| d.child(notice)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(div().flex_1().min_w_0().child(self.left.clone()))
+                    .when(self.split, |d| {
+                        d.child(div().w(px(2.)).h_full().bg(rgb(0xc6d3e7)))
+                            .when_some(self.right.clone(), |d, right| {
+                                d.child(div().flex_1().min_w_0().child(right))
+                            })
+                    }),
+            )
+    }
+}
+
+pub fn can_quit(cx: &mut App) -> bool {
+    for handle in cx.windows() {
+        let mut panes = Vec::new();
+        if let Some(workspace) = handle.downcast::<Workspace>() {
+            if let Ok(workspace) = workspace.read(cx) {
+                panes.push(workspace.left.clone());
+                if let Some(right) = &workspace.right {
+                    panes.push(right.clone());
+                }
+            }
+        }
+        if let Some(explorer) = handle.downcast::<Explorer>() {
+            if let Ok(root) = explorer.update(cx, |_, _, cx| cx.entity()) {
+                panes.push(root);
+            }
+        }
+        let busy: Vec<_> = panes
+            .into_iter()
+            .filter(|pane| {
+                let view = pane.read(cx);
+                view.running.is_some() || !view.queue.is_empty()
+            })
+            .collect();
+        if !busy.is_empty() {
+            for pane in busy {
+                pane.update(cx, |pane, cx| {
+                    pane.notice = Some((
+                        "Finish or cancel queued/running transfers before quitting.".into(),
+                        true,
+                    ));
+                    pane.queue_visible = true;
+                    cx.notify();
+                });
+            }
+            let _ = cx.update_window(handle, |_, window, _| window.activate_window());
+            return false;
+        }
+    }
+    true
 }

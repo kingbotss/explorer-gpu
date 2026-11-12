@@ -30,6 +30,10 @@ enum Command {
     Discard,
     Cancel,
     Quit,
+    ValidateJson,
+    FormatJson,
+    GoTo,
+    Recovery,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Pending {
@@ -132,6 +136,13 @@ fn scrollbar(
     })
 }
 pub struct CodeEditor {
+    goto: Entity<Input>,
+    recovery: explorer::recovery::Store,
+    recovery_origin: std::path::PathBuf,
+    last_recovery: Option<u64>,
+    discard_recovery: bool,
+    json_issue: Option<crate::json_tools::Issue>,
+    json_checked: Option<u64>,
     document: Document,
     focus: FocusHandle,
     query: Entity<Input>,
@@ -190,12 +201,91 @@ pub fn open(path: &Path, cx: &mut App) -> io::Result<()> {
     crate::native::set_main_window_count(cx.windows().len());
     Ok(())
 }
+pub fn open_recovered(snapshot: explorer::recovery::Snapshot, cx: &mut App) -> io::Result<()> {
+    crate::editor_quit::install(cx)?;
+    for handle in cx.windows() {
+        if let Some(handle) = handle.downcast::<CodeEditor>() {
+            if handle
+                .read(cx)
+                .is_ok_and(|editor| editor.document.path == snapshot.path)
+            {
+                return Err(io::Error::other(
+                    "This file already has an editor window. Close it before restoring its snapshot.",
+                ));
+            }
+        }
+    }
+    let document = Document::from_recovery(snapshot)?;
+    cx.open_window(WindowOptions{window_bounds:Some(WindowBounds::Windowed(Bounds::centered(None,size(px(1100.),px(780.)),cx))),titlebar:Some(TitlebarOptions{title:Some("Recovered text editor".into()),..Default::default()}),..Default::default()},|window,cx|cx.new(|cx|{let mut editor=CodeEditor::new(document,window,cx);editor.notice=Some(if editor.document.recovery_conflict(){"Recovered edits. The original changed on disk; use Save As to keep both versions.".into()}else{"Recovered unsaved edits. Save when ready.".into()});editor})).map_err(|e|io::Error::other(e.to_string()))?;
+    crate::native::set_main_window_count(cx.windows().len());
+    Ok(())
+}
 impl CodeEditor {
     fn new(document: Document, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
         let query = cx.new(|cx| Input::new("Find (case sensitive)", cx));
         let replacement = cx.new(|cx| Input::new("Replace with", cx));
+        let goto = cx.new(|cx| Input::new("Line:column", cx));
+        cx.subscribe_in(&goto, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::Submit) {
+                this.command(Command::GoTo, window, cx)
+            }
+        })
+        .detach();
+        let recovery_origin = document.path.clone();
+        #[cfg(not(test))]
+        let recovery = explorer::recovery::Store::user();
+        #[cfg(test)]
+        let recovery =
+            explorer::recovery::Store::for_directory(std::env::temp_dir().join(format!(
+                "explorer-editor-recovery-test-{}-{:x}",
+                std::process::id(),
+                explorer::recovery::fingerprint(document.path.to_string_lossy().as_bytes())
+            )));
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let capture = match this.update(cx, |this, _| {
+                    if !this.document.dirty() || this.discard_recovery {
+                        return None;
+                    }
+                    let hash =
+                        explorer::recovery::fingerprint(this.document.buffer.text.value.as_bytes());
+                    if this.last_recovery == Some(hash) {
+                        return None;
+                    }
+                    this.last_recovery = Some(hash);
+                    Some((this.recovery.clone(), this.document.snapshot()))
+                }) {
+                    Ok(capture) => capture,
+                    Err(_) => break,
+                };
+                if let Some((store, snapshot)) = capture {
+                    let path = snapshot.path.clone();
+                    let worker_store = store.clone();
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { worker_store.save(&snapshot) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if let Err(error) = result {
+                            this.last_recovery = None;
+                            this.notice = Some(format!("Recovery snapshot failed: {error}"));
+                            cx.notify();
+                        } else if !this.document.dirty()
+                            || this.discard_recovery
+                            || this.document.path != path
+                        {
+                            let _ = store.remove(&path);
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
         cx.subscribe_in(&query, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::Submit) {
                 this.command(Command::Next, window, cx)
@@ -225,6 +315,13 @@ impl CodeEditor {
             .unwrap_or(true)
         });
         Self {
+            goto,
+            recovery,
+            recovery_origin,
+            last_recovery: None,
+            discard_recovery: false,
+            json_issue: None,
+            json_checked: None,
             document,
             focus,
             query,
@@ -254,6 +351,9 @@ impl CodeEditor {
         cx.notify();
     }
     fn completed_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_recovery();
+        self.recovery_origin = self.document.path.clone();
+        self.last_recovery = None;
         self.notice = Some("Saved".into());
         match self.pending.take() {
             Some(Pending::Close) => window.remove_window(),
@@ -261,6 +361,12 @@ impl CodeEditor {
             _ => {}
         }
         cx.notify();
+    }
+    fn clear_recovery(&self) {
+        let _ = self.recovery.remove(&self.recovery_origin);
+        if self.recovery_origin != self.document.path {
+            let _ = self.recovery.remove(&self.document.path);
+        }
     }
     fn save(&mut self, as_new: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving {
@@ -304,6 +410,8 @@ impl CodeEditor {
     fn reload(&mut self, cx: &mut Context<Self>) {
         match Document::open(&self.document.path) {
             Ok(document) => {
+                self.clear_recovery();
+                self.last_recovery = None;
                 self.document = document;
                 self.scroll_y = px(0.);
                 self.left = px(0.);
@@ -329,6 +437,77 @@ impl CodeEditor {
             return;
         }
         match command {
+            Command::Recovery => crate::recovery_window::open(cx),
+            Command::ValidateJson => {
+                self.json_issue =
+                    crate::json_tools::validate(&self.document.buffer.text.value).err();
+                self.notice = Some(
+                    self.json_issue
+                        .as_ref()
+                        .map(|issue| issue.message.clone())
+                        .unwrap_or_else(|| "Valid JSON".into()),
+                );
+            }
+            Command::FormatJson => {
+                match crate::json_tools::format(&self.document.buffer.text.value) {
+                    Ok(value) => {
+                        let value = value.replace('\n', self.document.newline);
+                        self.document
+                            .buffer
+                            .replace(Some(0..self.document.buffer.text.value.len()), &value);
+                        self.json_issue = None;
+                        self.reveal = true;
+                        self.notice = Some("JSON formatted; use Save to write it.".into());
+                    }
+                    Err(issue) => {
+                        self.notice = Some(issue.message.clone());
+                        self.json_issue = Some(issue);
+                    }
+                }
+            }
+            Command::GoTo => {
+                let value = self.goto.read(cx).value().to_owned();
+                let mut parts = value.split(':');
+                let line = parts
+                    .next()
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .filter(|n| *n > 0);
+                let column = parts
+                    .next()
+                    .map(|n| n.parse::<usize>())
+                    .transpose()
+                    .ok()
+                    .flatten()
+                    .unwrap_or(1)
+                    .max(1);
+                if let Some(line) = line {
+                    let rows = rows(&self.document.buffer.text.value, None);
+                    if let Some(row) = rows.iter().find(|row| row.line == line) {
+                        let end = rows
+                            .iter()
+                            .rev()
+                            .find(|r| r.line == line)
+                            .unwrap()
+                            .range
+                            .end;
+                        let source = &self.document.buffer.text.value[row.range.start..end];
+                        let index = source
+                            .char_indices()
+                            .nth(column - 1)
+                            .map_or(end, |(i, _)| row.range.start + i);
+                        self.document.buffer.text.cursor = index;
+                        self.document.buffer.text.anchor = index;
+                        self.reveal = true;
+                        self.focus.focus(window);
+                    } else {
+                        self.notice = Some("That line is outside the document.".into());
+                    }
+                } else {
+                    self.notice = Some(
+                        "Enter a positive line number, optionally followed by :column.".into(),
+                    );
+                }
+            }
             Command::Save => {
                 self.save(false, window, cx);
                 return;
@@ -422,9 +601,16 @@ impl CodeEditor {
                 }
             }
             Command::Discard => match self.pending.take() {
-                Some(Pending::Close) => window.remove_window(),
+                Some(Pending::Close) => {
+                    self.discard_recovery = true;
+                    self.clear_recovery();
+                    window.remove_window();
+                }
                 Some(Pending::Quit) => {
-                    crate::editor_quit::discard_and_continue(window.window_handle(), cx);
+                    self.discard_recovery = true;
+                    self.clear_recovery();
+                    window.remove_window();
+                    cx.defer(crate::editor_quit::continue_review);
                 }
                 Some(Pending::Reload) => self.reload(cx),
                 None => {}
@@ -448,6 +634,11 @@ impl CodeEditor {
                 }),
                 "f" => Some(Command::Find),
                 "g" => Some(Command::Next),
+                "l" => {
+                    self.goto.update(cx, |input, cx| input.activate(window, cx));
+                    cx.stop_propagation();
+                    return;
+                }
                 "w" => Some(Command::Close),
                 "q" => Some(Command::Quit),
                 "z" => Some(if modifiers.shift {
@@ -766,6 +957,17 @@ impl EntityInputHandler for CodeEditor {
 }
 impl Render for CodeEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_json = self.document.path.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("ipynb")
+        });
+        if is_json && self.document.buffer.text.value.len() <= 1024 * 1024 {
+            let hash = explorer::recovery::fingerprint(self.document.buffer.text.value.as_bytes());
+            if self.json_checked != Some(hash) {
+                self.json_checked = Some(hash);
+                self.json_issue =
+                    crate::json_tools::validate(&self.document.buffer.text.value).err();
+            }
+        }
         window.set_window_title(&format!(
             "{}{} — Text editor · Explorer",
             if self.document.dirty() { "● " } else { "" },
@@ -888,6 +1090,25 @@ impl Render for CodeEditor {
                         .child(self.button("Replace All", Command::ReplaceAll, cx)),
                 )
             })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .bg(rgb(0xf5f7fb))
+                    .child(div().w(px(130.)).child(self.goto.clone()))
+                    .child(self.button("Go to line", Command::GoTo, cx))
+                    .child(self.button("Recover documents…", Command::Recovery, cx))
+                    .when(is_json, |d| {
+                        d.child(self.button("Validate JSON", Command::ValidateJson, cx))
+                            .child(self.button("Format JSON", Command::FormatJson, cx))
+                    })
+                    .when_some(self.json_issue.as_ref(), |d, issue| {
+                        d.child(format!("JSON error at {}:{}", issue.line, issue.column))
+                    }),
+            )
             .when_some(self.notice.clone(), |d, notice| {
                 d.child(
                     div()
@@ -1205,6 +1426,8 @@ impl Render for CodeEditor {
                                 let selection = editor.document.buffer.text.selection();
                                 let cursor = editor.document.buffer.text.cursor;
                                 let marked = editor.document.buffer.text.marked.clone();
+                                let json_error_line =
+                                    editor.json_issue.as_ref().map(|issue| issue.line);
                                 let scrollbar_dragging = editor.scrollbar_drag.is_some();
                                 if scrollbar_dragging {
                                     let weak = painter.downgrade();
@@ -1268,6 +1491,15 @@ impl Render for CodeEditor {
                                     rgb(0xf5f7fb),
                                 ));
                                 for row in &painted {
+                                    if json_error_line == Some(row.row.line) {
+                                        window.paint_quad(fill(
+                                            Bounds::new(
+                                                point(bounds.left(), bounds.top() + row.y),
+                                                size(bounds.size.width, height),
+                                            ),
+                                            rgba(0xffdddd88),
+                                        ));
+                                    }
                                     let origin =
                                         point(bounds.left() + px(64.) - left, bounds.top() + row.y);
                                     if row.row.first {
@@ -1427,6 +1659,15 @@ impl Render for CodeEditor {
                     .bg(rgb(0xf5f7fb))
                     .child(status),
             )
+    }
+}
+impl Drop for CodeEditor {
+    fn drop(&mut self) {
+        if self.document.dirty() && !self.discard_recovery {
+            if let Err(error) = self.recovery.save(&self.document.snapshot()) {
+                eprintln!("Could not save final editor recovery: {error}");
+            }
+        }
     }
 }
 fn syntax_runs(source: &str, font: Font, extension: &str) -> Vec<TextRun> {

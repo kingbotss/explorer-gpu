@@ -423,7 +423,7 @@ fn cancelled(cancel: &AtomicBool) -> io::Result<()> {
         Ok(())
     }
 }
-fn validate_transfer(from: &Path, to: &Path) -> io::Result<()> {
+pub fn validate_transfer(from: &Path, to: &Path) -> io::Result<()> {
     let source = fs::canonicalize(from).or_else(|e| {
         if fs::symlink_metadata(from)?.is_symlink() {
             Ok(from.to_path_buf())

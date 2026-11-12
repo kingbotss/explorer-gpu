@@ -750,3 +750,241 @@ fn double_click_opens_clicked_folder_from_multiple_selection(cx: &mut TestAppCon
     f.double(Modifiers::none(), true, false);
     f.assert_open();
 }
+
+#[gpui::test]
+fn column_drag_updates_width_and_restores_it_after_navigation(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let old = f.visual.read(|cx| f.view.read(cx).columns[0]);
+    let handle_bounds = f.visual.debug_bounds("column-resize-0").unwrap();
+    let handle = point(handle_bounds.left() + px(3.), handle_bounds.top() + px(10.));
+    f.visual
+        .simulate_mouse_move(handle, None, Modifiers::default());
+    f.visual
+        .simulate_mouse_down(handle, MouseButton::Left, Modifiers::default());
+    let end = handle + point(px(60.), px(0.));
+    f.visual
+        .simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+    f.visual
+        .simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    f.visual
+        .read(|cx| assert_eq!(f.view.read(cx).columns[0], old + 60.));
+    let original = f.path.clone();
+    let elsewhere = f.expected.clone();
+    f.visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.navigate(elsewhere, cx);
+            assert_eq!(view.columns[0], 260.);
+            view.navigate(original, cx);
+            assert_eq!(view.columns[0], old + 60.);
+        })
+    });
+}
+#[gpui::test]
+fn batch_rename_displays_preview_before_any_file_is_changed(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let source = f.path.join("report.txt");
+    std::fs::write(&source, "original").unwrap();
+    f.visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.tabs[0].entries = vec![Entry::read(source.clone()).unwrap()];
+            view.rebuild(cx);
+            view.select(0, Modifiers::default(), cx);
+            view.perform(super::Action::BatchRename, window, cx);
+        })
+    });
+    assert!(f.visual.debug_bounds("rename-preview").is_some());
+    assert!(source.exists());
+    assert!(!f.path.join("report 001.txt").exists());
+    f.visual.simulate_keystrokes("escape");
+    assert!(source.exists());
+}
+#[gpui::test]
+fn conflict_buttons_send_choice_with_apply_to_all(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.conflict = Some(super::Conflict {
+                source: f.path.join("source"),
+                target: f.path.join("target"),
+                reply: tx,
+                all: false,
+            });
+            cx.notify();
+        })
+    });
+    let all = f.point("conflict-all");
+    f.click(all, Modifiers::default(), 1, false);
+    let choice = f.point("conflict-Keep Both");
+    f.click(choice, Modifiers::default(), 1, false);
+    let result = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+    assert_eq!(result.action, crate::jobs::ConflictAction::KeepBoth);
+    assert!(result.all);
+}
+#[gpui::test]
+fn queued_transfer_starts_only_after_current_job_completes(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let source = f.path.join("source.txt");
+    std::fs::write(&source, "queued").unwrap();
+    let target = f.expected.join("source.txt");
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let control = std::sync::Arc::new(crate::jobs::Control::new(cancel.clone(), true));
+            view.running = Some(super::Running {
+                cancel,
+                control,
+                rx,
+                label: "Held operation".into(),
+                bytes: 0,
+                worker: None,
+                cut_clipboard_version: None,
+            });
+            view.start(
+                crate::jobs::Job::Transfer {
+                    paths: vec![source.clone()],
+                    destination: f.expected.clone(),
+                    cut: false,
+                },
+                "Queued transfer",
+                cx,
+            );
+            assert_eq!(view.queue.len(), 1);
+        })
+    });
+    assert!(!target.exists());
+    tx.send(crate::jobs::JobEvent::Done {
+        changes: vec![],
+        errors: vec![],
+        summary: "Completed".into(),
+        remaining_undo: None,
+        remaining_cut: None,
+        retry: None,
+    })
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !target.exists() {
+        f.visual
+            .update(|_, cx| view.update(cx, |view, cx| view.poll(cx)));
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "queued");
+}
+#[gpui::test]
+fn workspace_creates_independent_panes_and_keeps_peer_navigation_independent(
+    cx: &mut TestAppContext,
+) {
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let view = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        view.update(cx, |workspace, cx| {
+            if !workspace.split {
+                workspace.toggle(window, cx);
+            }
+            let left = workspace.left.clone();
+            let right = workspace.right.as_ref().unwrap().clone();
+            let original = left.read(cx).tab().path.clone();
+            right.update(cx, |right, cx| {
+                right.navigate(PathBuf::from("/private/tmp"), cx)
+            });
+            assert_eq!(left.read(cx).tab().path, original);
+            assert!(left.read(cx).other.is_some());
+            assert!(right.read(cx).other.is_some());
+        })
+    });
+}
+#[gpui::test]
+fn search_filters_apply_to_local_metadata_and_recursive_results_are_not_name_filtered_again(
+    cx: &mut TestAppContext,
+) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let a = f.path.join("report.txt");
+    let b = f.path.join("photo.jpg");
+    std::fs::write(&a, "invoice paid").unwrap();
+    std::fs::write(&b, "image").unwrap();
+    f.visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.tabs[0].entries = vec![Entry::read(a.clone()).unwrap(), Entry::read(b).unwrap()];
+            view.tab_mut().query = "ext:txt max:1KB".into();
+            view.rebuild(cx);
+            assert_eq!(view.visible.len(), 1);
+            view.tab_mut().recursive = true;
+            view.tab_mut().query = "content:\"invoice paid\"".into();
+            view.tab_mut().entries = vec![Entry::read(a).unwrap()];
+            view.rebuild(cx);
+            assert_eq!(view.visible.len(), 1);
+        })
+    });
+}
+
+#[gpui::test]
+fn workspace_copy_button_transfers_to_other_pane_without_changing_source(cx: &mut TestAppContext) {
+    let root = std::env::temp_dir().join(format!(
+        "explorer-workspace-copy-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, AtomicOrdering::Relaxed)
+    ));
+    let source = root.join("source");
+    let dest = root.join("dest");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    let file = source.join("example.txt");
+    std::fs::write(&file, "from left pane").unwrap();
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let view = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        view.update(cx, |workspace, cx| {
+            if !workspace.split {
+                workspace.toggle(window, cx);
+            }
+            workspace.left.update(cx, |left, cx| {
+                left.tabs = vec![Tab::new(765001, source.clone())];
+                left.active = 0;
+                left.tab_mut().entries = vec![Entry::read(file.clone()).unwrap()];
+                left.tab_mut().selected.insert(file.clone());
+                left.rebuild(cx);
+                left.focus.focus(window);
+            });
+            workspace.right.as_ref().unwrap().update(cx, |right, cx| {
+                right.tabs = vec![Tab::new(765002, dest.clone())];
+                right.active = 0;
+                right.rebuild(cx);
+            });
+        })
+    });
+    visual.run_until_parked();
+    let b = visual.debug_bounds("copy-other").unwrap();
+    let point = point(b.left() + px(5.), b.top() + px(5.));
+    visual.simulate_mouse_down(point, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_up(point, MouseButton::Left, Modifiers::default());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let done = visual.update(|_, cx| {
+            let left = view.read(cx).left.clone();
+            left.update(cx, |left, cx| left.poll(cx));
+            left.read(cx).running.is_none() && dest.join("example.txt").exists()
+        });
+        if done {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        std::fs::read_to_string(dest.join("example.txt")).unwrap(),
+        "from left pane"
+    );
+    assert!(file.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}

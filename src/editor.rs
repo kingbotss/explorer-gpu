@@ -135,6 +135,8 @@ pub struct Document {
     saved: String,
     disk: Vec<u8>,
     identity: (u64, u64),
+    recovery_conflict: bool,
+    recovery_base: Option<u64>,
 }
 impl Document {
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -162,14 +164,55 @@ impl Document {
             saved,
             disk,
             identity,
+            recovery_conflict: false,
+            recovery_base: None,
         })
     }
     pub fn dirty(&self) -> bool {
         self.buffer.text.value != self.saved
     }
+    pub fn recovery_base_fingerprint(&self) -> u64 {
+        self.recovery_base
+            .unwrap_or_else(|| crate::recovery::fingerprint(&self.disk))
+    }
+    pub fn from_recovery(snapshot: crate::recovery::Snapshot) -> io::Result<Self> {
+        let mut document = match Self::open(&snapshot.path) {
+            Ok(d) => d,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self {
+                path: snapshot.path.clone(),
+                encoding: snapshot.encoding,
+                newline: if snapshot.text.contains("\r\n") {
+                    "\r\n"
+                } else {
+                    "\n"
+                },
+                buffer: Buffer::new(String::new()),
+                saved: String::new(),
+                disk: Vec::new(),
+                identity: (0, 0),
+                recovery_conflict: false,
+                recovery_base: None,
+            },
+            Err(error) => return Err(error),
+        };
+        document.recovery_conflict =
+            document.path.exists() && crate::recovery::fingerprint(&document.disk) != snapshot.base;
+        document.encoding = snapshot.encoding;
+        document.recovery_base = Some(snapshot.base);
+        document.buffer = Buffer::new(snapshot.text);
+        Ok(document)
+    }
+    pub fn recovery_conflict(&self) -> bool {
+        self.recovery_conflict
+    }
     pub fn save(&mut self) -> io::Result<()> {
         let path = self.path.clone();
-        self.write(&path, false)
+        if self.recovery_conflict {
+            return Err(io::Error::other(
+                "The original changed since recovery. Use Save As to keep both versions.",
+            ));
+        }
+        self.write(&path, !path.try_exists()?)
     }
     /// Save As requires a new destination; replacing another file is deliberately
     /// explicit and is handled by choosing/opening that file first.
@@ -225,6 +268,8 @@ impl Document {
         self.identity = identity(&self.path)?;
         self.disk = bytes;
         self.saved = self.buffer.text.value.clone();
+        self.recovery_conflict = false;
+        self.recovery_base = None;
         Ok(())
     }
 }

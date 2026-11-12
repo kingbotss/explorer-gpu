@@ -13,9 +13,12 @@ struct Fixture {
 }
 impl Fixture {
     fn new(cx: &mut TestAppContext, text: &str) -> Self {
+        Self::with_extension(cx, text, "txt")
+    }
+    fn with_extension(cx: &mut TestAppContext, text: &str, extension: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "explorer-editor-ui-{}-{}.txt",
+            "explorer-editor-ui-{}-{}.{extension}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -444,4 +447,64 @@ fn wrapped_lines_scroll_and_short_files_stay_at_zero(cx: &mut TestAppContext) {
             .read_with(&wrapped.visual, |editor, _| editor.scroll_y > px(0.)
                 && editor.layout.first().unwrap().row.line == 1)
     );
+}
+
+#[gpui::test]
+fn json_validation_highlights_invalid_line_without_modifying_text(cx: &mut TestAppContext) {
+    let f = Fixture::with_extension(cx, "{\n  \"a\":\n}", "json");
+    f.view.read_with(&f.visual, |editor, _| {
+        let issue = editor.json_issue.as_ref().unwrap();
+        assert!(issue.line >= 2);
+        assert!(!editor.document.dirty());
+    });
+}
+#[gpui::test]
+fn json_format_preserves_duplicate_keys_large_numbers_and_undo(cx: &mut TestAppContext) {
+    let original = r#"{"a":900719925474099312345,"a":1e999,"text":"తెలుగు"}"#;
+    let mut f = Fixture::with_extension(cx, original, "json");
+    let view = f.view.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |editor, cx| {
+            editor.command(Command::FormatJson, window, cx)
+        })
+    });
+    let value = f.value();
+    assert!(value.contains("900719925474099312345"));
+    assert!(value.contains("1e999"));
+    assert_eq!(value.matches("\"a\"").count(), 2);
+    assert!(value.contains('\n'));
+    assert!(crate::json_tools::validate(&value).is_ok());
+    f.visual.simulate_keystrokes("cmd-z");
+    assert_eq!(f.value(), original);
+}
+#[gpui::test]
+fn go_to_line_handles_crlf_and_unicode_column_boundaries(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, "first\r\na🌍bc\r\nlast");
+    let view = f.view.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |editor, cx| {
+            editor.goto.update(cx, |input, cx| input.set("2:3", cx));
+            editor.command(Command::GoTo, window, cx);
+        })
+    });
+    f.visual.simulate_input("X");
+    assert_eq!(f.value(), "first\r\na🌍Xbc\r\nlast");
+}
+#[gpui::test]
+fn periodic_editor_recovery_preserves_original_and_clears_after_save(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, "original");
+    f.visual.simulate_input("new ");
+    let store = f
+        .view
+        .read_with(&f.visual, |editor, _| editor.recovery.clone());
+    f.visual
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    f.visual.run_until_parked();
+    let records = store.list().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(store.read(&records[0].file).unwrap().text, "new original");
+    assert_eq!(std::fs::read_to_string(&f.path).unwrap(), "original");
+    f.visual.simulate_keystrokes("cmd-s");
+    assert!(store.list().unwrap().is_empty());
 }

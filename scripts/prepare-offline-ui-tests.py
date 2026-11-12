@@ -41,6 +41,7 @@ gpui={version="=0.2.2",features=["runtime_shaders","test-support"]}
 explorer={path="../.."}
 anyhow="1"
 objc="0.2"
+serde_json={version="1",features=["arbitrary_precision"]}
 [patch.crates-io]
 gpui={path="gpui"}
 backtrace={path="backtrace"}

@@ -1,15 +1,28 @@
 use crate::native;
 use explorer::fs::{self, Change};
-use explorer::trash::{History, Item as TrashItem};
+#[cfg(not(test))]
+use explorer::trash::History;
+use explorer::trash::Item as TrashItem;
 use std::{
     collections::HashSet,
     path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::Sender,
+        mpsc::{self, RecvTimeoutError, Sender},
     },
 };
+fn remember_trash(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(not(test))]
+    {
+        History::remember_saved(from, to)
+    }
+    #[cfg(test)]
+    {
+        let _ = (from, to);
+        Ok(())
+    }
+}
 #[derive(Clone)]
 pub enum Job {
     RestoreTrash {
@@ -34,8 +47,45 @@ pub enum Job {
     },
     Compress(Vec<PathBuf>),
     Undo(Vec<Change>),
+    BatchRename(Vec<explorer::batch::Rename>),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictAction {
+    Replace,
+    Skip,
+    KeepBoth,
+}
+#[derive(Clone, Copy)]
+pub struct ConflictChoice {
+    pub action: ConflictAction,
+    pub all: bool,
+}
+pub struct Control {
+    pub cancel: Arc<AtomicBool>,
+    pub paused: AtomicBool,
+    pub interactive: bool,
+}
+impl Control {
+    pub fn new(cancel: Arc<AtomicBool>, interactive: bool) -> Self {
+        Self {
+            cancel,
+            paused: AtomicBool::new(false),
+            interactive,
+        }
+    }
+    fn checkpoint(&self) -> bool {
+        while self.paused.load(Ordering::Relaxed) && !self.cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        !self.cancel.load(Ordering::Relaxed)
+    }
 }
 pub enum JobEvent {
+    Conflict {
+        source: PathBuf,
+        target: PathBuf,
+        reply: Sender<ConflictChoice>,
+    },
     Progress {
         label: String,
         bytes: u64,
@@ -46,9 +96,15 @@ pub enum JobEvent {
         summary: String,
         remaining_undo: Option<Vec<Change>>,
         remaining_cut: Option<Vec<PathBuf>>,
+        retry: Option<Job>,
     },
 }
+#[allow(dead_code)]
 pub fn run(job: Job, cancel: Arc<AtomicBool>, tx: Sender<JobEvent>) {
+    run_controlled(job, Arc::new(Control::new(cancel, false)), tx)
+}
+pub fn run_controlled(job: Job, control: Arc<Control>, tx: Sender<JobEvent>) {
+    let cancel = control.cancel.clone();
     let mut changes = vec![];
     let mut errors = vec![];
     let mut bytes = 0;
@@ -56,7 +112,10 @@ pub fn run(job: Job, cancel: Arc<AtomicBool>, tx: Sender<JobEvent>) {
     let mut remaining_cut = None;
     let mut completed_cut = HashSet::new();
     let mut permanent_deletions = 0;
+    let mut replacement_backups = 0usize;
+    let mut retry = None;
     let mut progress = |n| {
+        control.checkpoint();
         bytes += n;
         let _ = tx.send(JobEvent::Progress {
             label: "Transferring files".into(),
@@ -66,7 +125,7 @@ pub fn run(job: Job, cancel: Arc<AtomicBool>, tx: Sender<JobEvent>) {
     let result: std::io::Result<()> = match job {
         Job::RestoreTrash { items, destination } => {
             for item in items {
-                if cancel.load(Ordering::Relaxed) {
+                if !control.checkpoint() {
                     errors.push("Restore cancelled".into());
                     break;
                 }
@@ -101,7 +160,7 @@ pub fn run(job: Job, cancel: Arc<AtomicBool>, tx: Sender<JobEvent>) {
         }
         Job::DeleteTrash(items) => {
             for item in items {
-                if cancel.load(Ordering::Relaxed) {
+                if !control.checkpoint() {
                     errors.push("Permanent deletion cancelled".into());
                     break;
                 }
@@ -117,12 +176,17 @@ pub fn run(job: Job, cancel: Arc<AtomicBool>, tx: Sender<JobEvent>) {
             destination,
             cut,
         } => {
+            let mut failed = Vec::new();
+            let mut policy = None;
             if cut {
                 remaining_cut = Some(paths.clone());
             }
-            for path in paths {
-                if cancel.load(Ordering::Relaxed) {
+            let mut sources = paths.into_iter();
+            while let Some(path) = sources.next() {
+                if !control.checkpoint() {
                     errors.push("Cancelled. Completed items were kept.".into());
+                    failed.push(path);
+                    failed.extend(sources);
                     break;
                 }
                 if cut
@@ -136,32 +200,163 @@ pub fn run(job: Job, cancel: Arc<AtomicBool>, tx: Sender<JobEvent>) {
                     continue;
                 }
                 let name = path.file_name().unwrap_or_default();
-                // Every collision gets a distinct name. Existing items are never replaced or merged.
-                let result = fs::unique_path(&destination, name, &cancel).and_then(|target| {
+                let mut target = destination.join(name);
+                let mut backup = None;
+                let result = (|| -> std::io::Result<Option<Change>> {
+                    let exists = match std::fs::symlink_metadata(&target) {
+                        Ok(_) => true,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(e) => return Err(e),
+                    };
+                    if exists {
+                        let existing_identity = fs::Identity::read(&target)?;
+                        let action = if target == path || !control.interactive {
+                            ConflictAction::KeepBoth
+                        } else if let Some(action) = policy {
+                            action
+                        } else {
+                            let (reply, rx) = mpsc::channel();
+                            tx.send(JobEvent::Conflict {
+                                source: path.clone(),
+                                target: target.clone(),
+                                reply,
+                            })
+                            .map_err(|_| std::io::Error::other("Transfer window closed"))?;
+                            let choice = loop {
+                                if !control.checkpoint() {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::Interrupted,
+                                        "Transfer cancelled",
+                                    ));
+                                }
+                                match rx.recv_timeout(std::time::Duration::from_millis(80)) {
+                                    Ok(choice) => break choice,
+                                    Err(RecvTimeoutError::Timeout) => {}
+                                    Err(_) => {
+                                        return Err(std::io::Error::other(
+                                            "Conflict decision was cancelled",
+                                        ));
+                                    }
+                                }
+                            };
+                            if choice.all {
+                                policy = Some(choice.action);
+                            }
+                            choice.action
+                        };
+                        match action {
+                            ConflictAction::Skip => return Ok(None),
+                            ConflictAction::KeepBoth => {
+                                target = fs::unique_path(&destination, name, &cancel)?
+                            }
+                            ConflictAction::Replace => {
+                                if !existing_identity.matches(&target) {
+                                    return Err(std::io::Error::other(
+                                        "The destination changed while you reviewed the conflict. Retry to review it again.",
+                                    ));
+                                }
+                                fs::validate_transfer(&path, &target)?;
+                                let source = std::fs::canonicalize(&path)?;
+                                if std::fs::symlink_metadata(&target)?.is_dir()
+                                    && source.starts_with(std::fs::canonicalize(&target)?)
+                                {
+                                    return Err(std::io::Error::other(
+                                        "Cannot replace a folder that contains the source.",
+                                    ));
+                                }
+                                let old = native::trash(&target)?;
+                                if let Err(error) = remember_trash(&target, &old) {
+                                    errors.push(format!(
+                                        "Could not save replaced item's restore location: {error}"
+                                    ));
+                                }
+                                backup = Some(Change::moved(target.clone(), old)?);
+                            }
+                        }
+                    }
+                    fs::validate_transfer(&path, &target)?;
                     if cut {
                         fs::move_item(&path, &target, &cancel, &mut progress)?;
                         completed_cut.insert(path.clone());
-                        Change::moved(path.clone(), target)
+                        Change::moved(path.clone(), target.clone()).map(Some)
                     } else {
                         fs::copy(&path, &target, &cancel, &mut progress)?;
-                        Change::created(target)
+                        Change::created(target.clone()).map(Some)
                     }
-                });
+                })();
                 match result {
-                    Ok(c) => changes.push(c),
-                    Err(e) => errors.push(format!("{}: {e}", path.display())),
+                    Ok(Some(c)) => {
+                        if let Some(backup) = backup.take() {
+                            changes.push(backup);
+                            replacement_backups += 1;
+                        }
+                        changes.push(c);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        failed.push(path.clone());
+                        errors.push(format!("{}: {e}", path.display()));
+                        if let Some(backup) = backup.take() {
+                            let restore = backup.original.as_ref().unwrap();
+                            let rollback = fs::move_item(
+                                &backup.current,
+                                restore,
+                                &AtomicBool::new(false),
+                                |_| {},
+                            );
+                            if let Err(error) = rollback {
+                                errors.push(format!(
+                                    "Old destination is recoverable in Trash at {}: {error}",
+                                    backup.current.display()
+                                ));
+                                changes.push(backup);
+                                replacement_backups += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if !failed.is_empty() {
+                retry = Some(Job::Transfer {
+                    paths: failed,
+                    destination,
+                    cut,
+                });
+            }
+            Ok(())
+        }
+        Job::BatchRename(plan) => {
+            for item in plan {
+                if !control.checkpoint() {
+                    errors.push("Batch rename cancelled; completed changes can be undone.".into());
+                    break;
+                }
+                let result = if item.identity.matches(&item.from) {
+                    fs::rename_exclusive(&item.from, &item.to)
+                        .and_then(|()| Change::moved(item.from.clone(), item.to.clone()))
+                } else {
+                    Err(std::io::Error::other(
+                        "The source changed since preview; review a new plan.",
+                    ))
+                };
+                match result {
+                    Ok(change) => changes.push(change),
+                    Err(error) => {
+                        errors.push(format!("{}: {error}", item.from.display()));
+                        break;
+                    }
                 }
             }
             Ok(())
         }
         Job::Trash(paths) => {
             for path in paths {
-                if cancel.load(Ordering::Relaxed) {
+                if !control.checkpoint() {
                     errors.push("Cancelled".into());
                     break;
                 }
                 match native::trash(&path).and_then(|to| {
-                    if let Err(error) = History::remember_saved(&path, &to) {
+                    if let Err(error) = remember_trash(&path, &to) {
                         errors.push(format!("Could not save restore location: {error}"));
                     }
                     Change::moved(path.clone(), to)
@@ -183,7 +378,7 @@ pub fn run(job: Job, cancel: Arc<AtomicBool>, tx: Sender<JobEvent>) {
         }
         Job::Compress(paths) => {
             for path in paths {
-                if cancel.load(Ordering::Relaxed) {
+                if !control.checkpoint() {
                     errors.push("Cancelled".into());
                     break;
                 }
@@ -209,7 +404,7 @@ pub fn run(job: Job, cancel: Arc<AtomicBool>, tx: Sender<JobEvent>) {
             // Reverse one item at a time. Failed or cancelled records stay on the undo stack.
             let mut failed = vec![];
             while let Some(c) = records.pop() {
-                if cancel.load(Ordering::Relaxed) {
+                if !control.checkpoint() {
                     records.push(c);
                     break;
                 }
@@ -229,14 +424,14 @@ pub fn run(job: Job, cancel: Arc<AtomicBool>, tx: Sender<JobEvent>) {
                                 .and_then(|p| std::fs::canonicalize(p).ok())
                                 == std::fs::canonicalize(root).ok()
                         }) {
-                            if let Err(error) = History::remember_saved(&c.current, original) {
+                            if let Err(error) = remember_trash(&c.current, original) {
                                 errors.push(format!("Could not save restore location: {error}"));
                             }
                         }
                     })
                 } else {
                     native::trash(&c.current).map(|to| {
-                        if let Err(error) = History::remember_saved(&c.current, &to) {
+                        if let Err(error) = remember_trash(&c.current, &to) {
                             errors.push(format!("Could not save restore location: {error}"));
                         }
                     })
@@ -264,8 +459,8 @@ pub fn run(job: Job, cancel: Arc<AtomicBool>, tx: Sender<JobEvent>) {
     } else {
         format!(
             "{} item{} completed",
-            changes.len() + permanent_deletions,
-            if changes.len() + permanent_deletions == 1 {
+            changes.len() + permanent_deletions - replacement_backups,
+            if changes.len() + permanent_deletions - replacement_backups == 1 {
                 ""
             } else {
                 "s"
@@ -281,5 +476,6 @@ pub fn run(job: Job, cancel: Arc<AtomicBool>, tx: Sender<JobEvent>) {
         summary,
         remaining_undo: remaining,
         remaining_cut,
+        retry,
     });
 }

@@ -3,8 +3,25 @@
 #[path = "../src/jobs.rs"]
 mod jobs;
 mod native {
-    pub fn trash(_: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
-        panic!("This test must not access the user's Trash")
+    pub fn trash(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+        // Emulate Trash entirely inside this test's isolated fixture.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = path
+            .ancestors()
+            .find(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("explorer-job-test-"))
+            })
+            .expect("Trash tests must remain in their own fixture");
+        let trash = root.join("fake-trash");
+        std::fs::create_dir_all(&trash)?;
+        let target = trash.join(format!(
+            "{}-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::rename(path, &target)?;
+        Ok(target)
     }
     pub fn compress(_: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
         panic!("This test does not use the native ZIP integration")
@@ -195,4 +212,219 @@ fn restore_to_selected_folder_uses_original_name_and_is_undoable() {
     );
     assert!(!path.exists());
     let _ = Entry::read(f.path("restore-here/original-name")).unwrap();
+}
+
+#[test]
+fn controlled_transfer_waits_for_skip_and_apply_to_all_without_touching_files() {
+    let f = Fixture::new();
+    let source = f.path("source");
+    let dest = f.path("dest");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&dest).unwrap();
+    for name in ["a", "b"] {
+        fs::write(source.join(name), b"source").unwrap();
+        fs::write(dest.join(name), b"existing").unwrap();
+    }
+    let control = Arc::new(jobs::Control::new(Arc::new(AtomicBool::new(false)), true));
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        jobs::run_controlled(
+            Job::Transfer {
+                paths: vec![source.join("a"), source.join("b")],
+                destination: dest,
+                cut: false,
+            },
+            control,
+            tx,
+        )
+    });
+    let mut conflicts = 0;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap() {
+            JobEvent::Conflict { reply, .. } => {
+                conflicts += 1;
+                reply
+                    .send(jobs::ConflictChoice {
+                        action: jobs::ConflictAction::Skip,
+                        all: true,
+                    })
+                    .unwrap();
+            }
+            JobEvent::Done {
+                changes, errors, ..
+            } => {
+                assert!(changes.is_empty());
+                assert!(errors.is_empty());
+                break;
+            }
+            _ => {}
+        }
+    }
+    handle.join().unwrap();
+    assert_eq!(conflicts, 1);
+    assert_eq!(fs::read(f.path("dest/a")).unwrap(), b"existing");
+}
+#[test]
+fn replacement_keeps_old_destination_in_fake_trash_and_records_undo_order() {
+    let f = Fixture::new();
+    fs::create_dir(f.path("source")).unwrap();
+    fs::create_dir(f.path("dest")).unwrap();
+    let source = f.path("source/a");
+    fs::write(&source, b"new").unwrap();
+    fs::write(f.path("dest/a"), b"old").unwrap();
+    let dest = f.path("dest");
+    let control = Arc::new(jobs::Control::new(Arc::new(AtomicBool::new(false)), true));
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        jobs::run_controlled(
+            Job::Transfer {
+                paths: vec![source],
+                destination: dest,
+                cut: false,
+            },
+            control,
+            tx,
+        )
+    });
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap() {
+            JobEvent::Conflict { reply, .. } => reply
+                .send(jobs::ConflictChoice {
+                    action: jobs::ConflictAction::Replace,
+                    all: false,
+                })
+                .unwrap(),
+            JobEvent::Done {
+                changes, errors, ..
+            } => {
+                assert!(errors.is_empty(), "{errors:?}");
+                assert_eq!(changes.len(), 2);
+                assert_eq!(fs::read(&changes[0].current).unwrap(), b"old");
+                assert_eq!(changes[0].original, Some(f.path("dest/a")));
+                assert_eq!(fs::read(&changes[1].current).unwrap(), b"new");
+                break;
+            }
+            _ => {}
+        }
+    }
+    handle.join().unwrap();
+}
+#[test]
+fn pause_can_be_cancelled_without_starting_a_transfer() {
+    let f = Fixture::new();
+    let source = f.path("source");
+    fs::write(&source, b"source").unwrap();
+    let dest = f.path("dest");
+    fs::create_dir(&dest).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let control = Arc::new(jobs::Control::new(cancel.clone(), true));
+    control.paused.store(true, Ordering::Relaxed);
+    let worker_control = control.clone();
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        jobs::run_controlled(
+            Job::Transfer {
+                paths: vec![source],
+                destination: dest,
+                cut: false,
+            },
+            worker_control,
+            tx,
+        )
+    });
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(50))
+            .is_err()
+    );
+    assert!(fs::read_dir(f.path("dest")).unwrap().next().is_none());
+    cancel.store(true, Ordering::Relaxed);
+    loop {
+        if let JobEvent::Done { retry, errors, .. } =
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap()
+        {
+            assert!(retry.is_some());
+            assert!(!errors.is_empty());
+            break;
+        }
+    }
+    handle.join().unwrap();
+}
+#[test]
+fn batch_rename_uses_preview_identity_and_collects_a_single_undo_group() {
+    let f = Fixture::new();
+    let source = f.path("source.txt");
+    fs::write(&source, b"source").unwrap();
+    let plan = explorer::batch::plan(
+        &[source.clone()],
+        &explorer::batch::Rules {
+            pattern: "renamed{ext}".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let done = run(Job::BatchRename(plan), false);
+    assert!(done.errors.is_empty());
+    assert_eq!(done.changes.len(), 1);
+    assert_eq!(fs::read(f.path("renamed.txt")).unwrap(), b"source");
+    let plan = explorer::batch::plan(
+        &[f.path("renamed.txt")],
+        &explorer::batch::Rules {
+            pattern: "next{ext}".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fs::remove_file(f.path("renamed.txt")).unwrap();
+    fs::write(f.path("renamed.txt"), b"replaced").unwrap();
+    let done = run(Job::BatchRename(plan), false);
+    assert!(!done.errors.is_empty());
+    assert!(!f.path("next.txt").exists());
+}
+
+#[test]
+fn destination_replaced_while_conflict_is_open_is_not_trashed() {
+    let f = Fixture::new();
+    fs::create_dir(f.path("source")).unwrap();
+    fs::create_dir(f.path("dest")).unwrap();
+    let source = f.path("source/a");
+    fs::write(&source, b"source").unwrap();
+    let target = f.path("dest/a");
+    fs::write(&target, b"old").unwrap();
+    let dest = f.path("dest");
+    let control = Arc::new(jobs::Control::new(Arc::new(AtomicBool::new(false)), true));
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        jobs::run_controlled(
+            Job::Transfer {
+                paths: vec![source],
+                destination: dest,
+                cut: false,
+            },
+            control,
+            tx,
+        )
+    });
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap() {
+            JobEvent::Conflict { reply, .. } => {
+                fs::rename(&target, f.path("original-destination")).unwrap();
+                fs::write(&target, b"replacement made elsewhere").unwrap();
+                reply
+                    .send(jobs::ConflictChoice {
+                        action: jobs::ConflictAction::Replace,
+                        all: false,
+                    })
+                    .unwrap();
+            }
+            JobEvent::Done { errors, retry, .. } => {
+                assert!(!errors.is_empty());
+                assert!(retry.is_some());
+                assert_eq!(fs::read(&target).unwrap(), b"replacement made elsewhere");
+                assert!(!f.path("fake-trash").exists());
+                break;
+            }
+            _ => {}
+        }
+    }
+    worker.join().unwrap();
 }

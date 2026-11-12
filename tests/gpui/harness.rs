@@ -28,8 +28,14 @@ mod icons;
 mod input;
 #[path = "../../src/jobs.rs"]
 mod jobs;
+#[path = "../../src/json_tools.rs"]
+mod json_tools;
 #[path = "../../src/native.rs"]
 mod native;
+#[path = "../../src/recovery_window.rs"]
+mod recovery_window;
+#[path = "../../src/tools_window.rs"]
+mod tools_window;
 mod app {
     include!("../../src/app.rs");
     #[cfg(test)]

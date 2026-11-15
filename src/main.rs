@@ -1,4 +1,5 @@
 mod app;
+mod duplicates_window;
 mod editor_quit;
 mod editor_window;
 mod icons;

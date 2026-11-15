@@ -64,6 +64,7 @@ impl Palette {
     }
 }
 struct Tab {
+    duplicates: Option<Entity<crate::duplicates_window::Duplicates>>,
     id: usize,
     path: PathBuf,
     history: Vec<PathBuf>,
@@ -85,6 +86,7 @@ struct Tab {
 impl Tab {
     fn new(id: usize, path: PathBuf) -> Self {
         Self {
+            duplicates: None,
             id,
             history: vec![path.clone()],
             path,
@@ -135,6 +137,7 @@ struct SizeWorker {
     cancel: Arc<AtomicBool>,
 }
 struct Running {
+    size_paths: Vec<PathBuf>,
     cut_clipboard_version: Option<i64>,
     cancel: Arc<AtomicBool>,
     rx: Receiver<JobEvent>,
@@ -220,6 +223,7 @@ pub enum Action {
     CopyOther,
     MoveOther,
     Compare,
+    Duplicates,
     BatchRename,
     SearchHelp,
     Queue,
@@ -510,14 +514,15 @@ impl Explorer {
         if self.secondary {
             return;
         }
-        self.settings.tabs = self.tabs.iter().map(|t| t.path.clone()).collect();
-        self.settings.active = self.active;
+        self.settings.tabs = self.tabs.iter().filter(|t| t.duplicates.is_none()).map(|t| t.path.clone()).collect();
+        self.settings.active = self.tabs[..self.active].iter().filter(|t| t.duplicates.is_none()).count().min(self.settings.tabs.len().saturating_sub(1));
         #[cfg(not(test))]
         if let Err(e) = self.settings.save(&Session::location()) {
             self.notice = Some((format!("Could not save preferences: {e}"), true));
         }
     }
     fn remember_layout(&mut self) -> bool {
+        if self.tab().duplicates.is_some() { return false; }
         let layout = session::FolderLayout {
             path: self.tab().path.clone(),
             sort: match self.sort {
@@ -568,6 +573,7 @@ impl Explorer {
         }
     }
     fn load(&mut self, index: usize, recursive: bool, cx: &mut Context<Self>) {
+        if self.tabs[index].duplicates.is_some() { return; }
         let hidden = self.settings.hidden;
         let tx = self.tx.clone();
         let watches = self.tabs.iter().filter(|tab| tab.watch.is_some()).count();
@@ -757,7 +763,9 @@ impl Explorer {
         }
         self.clicks.clear();
         self.cancel_sizes();
-        self.folder_sizes.clear();
+        if self.tab().duplicates.is_none() && self.tabs[index].duplicates.is_none() {
+            self.folder_sizes.clear();
+        }
         self.preview_path = None;
         self.remember_layout();
         self.active = index;
@@ -768,6 +776,11 @@ impl Explorer {
         self.search.update(cx, |input, cx| input.set(query, cx));
         self.scroll = UniformListScrollHandle::new();
         self.rebuild(cx);
+        if let Some(duplicates) = &self.tab().duplicates {
+            duplicates.read(cx).focus_handle(cx).focus(window);
+            self.save();
+            return;
+        }
         if self.tab().entries.is_empty() && !self.tab().loading {
             self.load(index, self.tab().recursive, cx);
         }
@@ -782,6 +795,19 @@ impl Explorer {
         let id = self.next_tab;
         self.next_tab += 1;
         self.tabs.push(Tab::new(id, path));
+        self.switch_tab(self.tabs.len() - 1, window, cx);
+    }
+    fn duplicate_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() >= 64 {
+            self.notice = Some(("The maximum is 64 tabs.".into(), true));
+            cx.notify();
+            return;
+        }
+        let root = self.tab().path.clone();
+        let mut tab = Tab::new(self.next_tab, root.clone());
+        self.next_tab += 1;
+        tab.duplicates = Some(cx.new(|cx| crate::duplicates_window::Duplicates::new(root, window, cx)));
+        self.tabs.push(tab);
         self.switch_tab(self.tabs.len() - 1, window, cx);
     }
     fn selected(&self) -> Vec<PathBuf> {
@@ -960,6 +986,20 @@ impl Explorer {
             }
         }
         self.start_size_worker();
+    }
+    fn invalidate_sizes(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let affected = |folder: &Path| paths.iter().any(|path| folder.starts_with(path) || path.starts_with(folder));
+        let pending: Vec<_> = self.folder_sizes.iter()
+            .filter(|(path, value)| matches!(value, SizeValue::Calculating) && !affected(path))
+            .map(|(path, _)| path.clone()).collect();
+        // Reject late results, then resume unaffected calculations with the new generation.
+        self.cancel_sizes();
+        self.folder_sizes.retain(|path, _| !affected(path));
+        self.request_sizes(pending, false);
+        self.size_sort_dirty = self.sort == Sort::Size;
     }
     fn start_size_worker(&mut self) {
         if self.size_worker.is_some() {
@@ -1198,15 +1238,20 @@ impl Explorer {
                         self.retry = retry;
                     }
                     self.conflict = None;
-                    let cut_version = self
-                        .running
-                        .take()
-                        .and_then(|running| running.cut_clipboard_version);
+                    let running = self.running.take();
+                    let cut_version = running.as_ref().and_then(|running| running.cut_clipboard_version);
                     if let (Some(version), Some(pending)) = (cut_version, remaining_cut) {
                         self.finish_cut(version, native::clipboard_version(), pending);
                     }
-                    self.cancel_sizes();
-                    self.folder_sizes.clear();
+                    let mut size_paths = running.map(|running| running.size_paths).unwrap_or_default();
+                    for change in &changes {
+                        size_paths.push(change.current.clone());
+                        size_paths.extend(change.original.clone());
+                    }
+                    self.invalidate_sizes(&size_paths);
+                    if let Some(peer) = self.other.as_ref().and_then(|peer| peer.upgrade()) {
+                        peer.update(cx, |peer, cx| { peer.invalidate_sizes(&size_paths); cx.notify(); });
+                    }
                     if let Some(records) = remaining_undo {
                         if !records.is_empty() {
                             self.undo.push(records);
@@ -1257,7 +1302,7 @@ impl Explorer {
                 .iter()
                 .enumerate()
                 .filter(|(_, tab)| {
-                    !tab.loading
+                    tab.duplicates.is_none() && !tab.loading
                         && !tab.recursive
                         && (tab.watch_dirty && tab.refreshed.elapsed() > Duration::from_millis(250)
                             || tab.refreshed.elapsed() > Duration::from_secs(4))
@@ -1299,6 +1344,7 @@ impl Explorer {
         self.launch(queued, cx);
     }
     fn launch(&mut self, queued: Queued, cx: &mut Context<Self>) {
+        let size_paths = queued.job.affected_paths();
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let control = Arc::new(jobs::Control::new(cancel.clone(), true));
@@ -1306,6 +1352,7 @@ impl Explorer {
         let worker =
             std::thread::spawn(move || jobs::run_controlled(queued.job, worker_control, tx));
         self.running = Some(Running {
+            size_paths,
             cut_clipboard_version: queued.cut_version,
             cancel,
             rx,
@@ -1486,6 +1533,9 @@ impl Explorer {
             .collect()
     }
     pub fn perform(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab().duplicates.is_some() && !matches!(action, Action::NewTab | Action::CloseTab | Action::Quit | Action::Dark | Action::Help | Action::Split | Action::Queue) {
+            return;
+        }
         let background_menu = self
             .menu
             .as_ref()
@@ -1538,6 +1588,7 @@ impl Explorer {
         }
         let paths = self.selected();
         match action {
+            Action::Duplicates => self.duplicate_tab(window, cx),
             Action::Split => cx.emit(ExplorerEvent::Split),
             Action::CopyOther | Action::MoveOther => {
                 if let Some(peer) = self.other.as_ref().and_then(|p| p.upgrade()) {
@@ -2227,10 +2278,11 @@ impl Explorer {
                     .gap_1()
                     .children(self.tabs.iter().enumerate().map(|(i, t)| {
                         let active = i == self.active;
-                        let name = display_name(&t.path);
+                        let name = if t.duplicates.is_some() { "Find duplicates".into() } else { display_name(&t.path) };
                         let id = t.id;
                         div()
                             .id(("tab", id))
+                            .debug_selector(move || format!("folder-tab-{id}"))
                             .flex()
                             .items_center()
                             .gap_2()
@@ -4201,6 +4253,9 @@ impl Focusable for Explorer {
 }
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(duplicates) = &self.tab().duplicates {
+            duplicates.update(cx, |duplicates, cx| duplicates.set_dark(self.settings.dark, cx));
+        }
         let p = self.palette();
         let pointer_view = cx.entity().downgrade();
         div()
@@ -4285,18 +4340,23 @@ impl Render for Explorer {
             )
             .when(!self.workspace_child,|d|d.child(self.titlebar(cx)))
             .child(self.tabstrip(cx))
-            .child(self.navigation(cx))
-            .child(self.toolbar(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .when(!self.pane_mode,|d|d.child(self.sidebar(cx)))
-                    .child(self.files(cx))
-                    .when(self.settings.preview, |d| d.child(self.preview(cx))),
-            )
+            .when_some(self.tab().duplicates.clone(), |d, duplicates| {
+                d.child(div().flex_1().min_h_0().child(duplicates))
+            })
+            .when(self.tab().duplicates.is_none(), |d| {
+                d.child(self.navigation(cx))
+                    .child(self.toolbar(cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .when(!self.pane_mode,|d|d.child(self.sidebar(cx)))
+                            .child(self.files(cx))
+                            .when(self.settings.preview, |d| d.child(self.preview(cx))),
+                    )
+            })
             .when_some(self.tab().issue.clone(), |d, issue| {
                 d.child(
                     div()
@@ -4347,7 +4407,7 @@ impl Render for Explorer {
                 )
             })
             .child(self.activity(cx))
-            .child(self.status())
+            .when(self.tab().duplicates.is_none(), |d| d.child(self.status()))
             .when_some(self.context_menu(window, cx), |d, menu| d.child(menu))
             .when_some(self.modal(cx), |d, modal| d.child(modal))
     }
@@ -4553,7 +4613,7 @@ impl Workspace {
         let view = active.read(cx);
         let p = view.palette();
         let selected = !view.tab().selected.is_empty();
-        let normal = !view.in_trash();
+        let normal = !view.in_trash() && view.tab().duplicates.is_none();
         let items = [
             (
                 Action::Split,
@@ -4572,6 +4632,13 @@ impl Workspace {
                 "folder",
                 normal,
                 "compare-folders",
+            ),
+            (
+                Action::Duplicates,
+                "Find duplicates…",
+                "search",
+                normal,
+                "find-duplicates",
             ),
             (
                 Action::CopyOther,

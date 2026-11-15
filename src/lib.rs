@@ -1,6 +1,8 @@
 //! Filesystem and session logic, independent of the GUI and third-party crates.
 pub mod batch;
 pub mod compare;
+mod checksum;
+pub mod duplicates;
 pub mod editor;
 pub mod fs;
 pub mod interaction;

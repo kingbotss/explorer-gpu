@@ -43,6 +43,13 @@ mod app {
         include!("dispatch.rs");
     }
 }
+mod duplicates_window {
+    include!("../../src/duplicates_window.rs");
+    #[cfg(test)]
+    mod regression {
+        include!("duplicates.rs");
+    }
+}
 #[cfg(test)]
 mod quit_regression {
     include!("quit.rs");

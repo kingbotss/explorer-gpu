@@ -837,6 +837,7 @@ fn queued_transfer_starts_only_after_current_job_completes(cx: &mut TestAppConte
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let control = std::sync::Arc::new(crate::jobs::Control::new(cancel.clone(), true));
             view.running = Some(super::Running {
+                size_paths: vec![],
                 cancel,
                 control,
                 rx,
@@ -1005,6 +1006,7 @@ fn busy_quit_is_cancelled_with_visible_transfer_window_and_can_be_retried(cx: &m
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let control = std::sync::Arc::new(crate::jobs::Control::new(cancel.clone(), true));
             view.running = Some(super::Running {
+                size_paths: vec![],
                 cancel,
                 control,
                 rx,
@@ -1046,6 +1048,7 @@ fn closing_workspace_with_transfers_keeps_window_responsive_until_work_is_done(
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let control = std::sync::Arc::new(crate::jobs::Control::new(cancel.clone(), true));
                 left.running = Some(super::Running {
+                    size_paths: vec![],
                     cancel,
                     control,
                     rx,
@@ -1081,6 +1084,7 @@ fn unexpected_view_release_cancels_without_joining_a_blocked_worker_on_ui_thread
             let mut view = Explorer::new(window, cx);
             let control = std::sync::Arc::new(crate::jobs::Control::new(cancel.clone(), true));
             view.running = Some(super::Running {
+                size_paths: vec![],
                 cancel,
                 control,
                 rx,
@@ -1256,4 +1260,127 @@ fn copy_as_path_background_menu_uses_current_folder_with_selection(cx: &mut Test
             .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
         Some(f.path.to_str().unwrap().to_owned())
     );
+}
+
+#[gpui::test]
+fn completed_folder_deletion_keeps_unrelated_calculated_sizes(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let sibling = f.path.join("keep");
+    std::fs::create_dir(&sibling).unwrap();
+    std::fs::write(sibling.join("data"), [0; 1234]).unwrap();
+    std::fs::write(f.expected.join("delete-data"), [0; 20]).unwrap();
+    let view = f.view.clone();
+    f.visual.update(|_, cx| {
+        view.update(cx, |view, _| {
+            view.request_sizes(
+                vec![f.expected.clone(), sibling.clone(), f.path.clone()],
+                true,
+            );
+        })
+    });
+    f.finish_sizes();
+    let moved = f.path.join("deleted");
+    std::fs::rename(&f.expected, &moved).unwrap();
+    let change = explorer::fs::Change::moved(f.expected.clone(), moved).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.visual.update(|_, cx| {
+        view.update(cx, |view, _| {
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            view.running = Some(super::Running {
+                size_paths: vec![f.expected.clone()],
+                control: std::sync::Arc::new(crate::jobs::Control::new(cancel.clone(), true)),
+                cancel,
+                rx,
+                label: "Deleting folder".into(),
+                bytes: 0,
+                worker: None,
+                cut_clipboard_version: None,
+            });
+        })
+    });
+    tx.send(crate::jobs::JobEvent::Done {
+        changes: vec![change],
+        errors: vec![],
+        summary: "Deleted".into(),
+        remaining_undo: None,
+        remaining_cut: None,
+        retry: None,
+    })
+    .unwrap();
+    f.visual.update(|_, cx| view.update(cx, |view, cx| {
+        view.poll(cx);
+        assert!(matches!(view.folder_sizes.get(&sibling), Some(super::SizeValue::Ready(size)) if size.bytes == 1234));
+        assert!(!view.folder_sizes.contains_key(&f.expected));
+        assert!(!view.folder_sizes.contains_key(&f.path));
+    }));
+}
+#[gpui::test]
+fn nested_changes_invalidate_only_the_affected_folder_and_ancestors(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let sibling = f.path.join("keep");
+    std::fs::create_dir(&sibling).unwrap();
+    let view = f.view.clone();
+    f.visual.update(|_, cx| {
+        view.update(cx, |view, _| {
+            view.request_sizes(
+                vec![f.expected.clone(), sibling.clone(), f.path.clone()],
+                true,
+            );
+        })
+    });
+    f.finish_sizes();
+    f.visual.update(|_, cx| {
+        view.update(cx, |view, _| {
+            let old_generation = view.size_generation;
+            view.invalidate_sizes(&[f.expected.join("new-file")]);
+            assert!(!view.folder_sizes.contains_key(&f.expected));
+            assert!(!view.folder_sizes.contains_key(&f.path));
+            assert!(view.folder_sizes.contains_key(&sibling));
+            assert!(view.size_generation > old_generation);
+        })
+    });
+}
+#[gpui::test]
+fn duplicate_finder_opens_from_tools_within_the_existing_application(cx: &mut TestAppContext) {
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let workspace = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    visual.run_until_parked();
+    let tools = visual.debug_bounds("workspace-tools").unwrap();
+    visual.simulate_click(tools.center(), Modifiers::default());
+    let item = visual.debug_bounds("find-duplicates").unwrap();
+    visual.simulate_click(item.center(), Modifiers::default());
+    let left = visual.read(|cx| workspace.read(cx).left.clone());
+    let duplicate_id = visual.read(|cx| {
+        assert_eq!(cx.windows().len(), 1);
+        let left = left.read(cx);
+        assert_eq!(left.tabs.len(), 2);
+        assert!(left.tab().duplicates.is_some());
+        assert_eq!(
+            left.settings.tabs.len(),
+            1,
+            "Tool tabs must not become saved folder tabs"
+        );
+        left.tab().id
+    });
+    // The ordinary folder tab stays available, and returning preserves the tool entity.
+    let first_id = visual.read(|cx| left.read(cx).tabs[0].id);
+    let first = visual
+        .debug_bounds(Box::leak(format!("folder-tab-{first_id}").into_boxed_str()))
+        .unwrap();
+    visual.simulate_click(first.center(), Modifiers::default());
+    visual.read(|cx| assert!(left.read(cx).tab().duplicates.is_none()));
+    let duplicate = visual
+        .debug_bounds(Box::leak(
+            format!("folder-tab-{duplicate_id}").into_boxed_str(),
+        ))
+        .unwrap();
+    visual.simulate_click(duplicate.center(), Modifiers::default());
+    assert!(visual.debug_bounds("duplicates-scan").is_some());
+    visual.simulate_keystrokes("cmd-w");
+    visual.read(|cx| {
+        assert_eq!(cx.windows().len(), 1);
+        assert_eq!(left.read(cx).tabs.len(), 1);
+        assert!(left.read(cx).tab().duplicates.is_none());
+    });
 }

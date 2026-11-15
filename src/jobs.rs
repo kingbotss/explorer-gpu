@@ -49,6 +49,58 @@ pub enum Job {
     Undo(Vec<Change>),
     BatchRename(Vec<explorer::batch::Rename>),
 }
+impl Job {
+    /// Paths potentially changed, including incomplete/cancelled operations and undo.
+    pub fn affected_paths(&self) -> Vec<PathBuf> {
+        match self {
+            Self::Transfer {
+                paths,
+                destination,
+                cut,
+            } => paths
+                .iter()
+                .flat_map(|path| {
+                    let target = destination.join(path.file_name().unwrap_or_default());
+                    std::iter::once(target).chain(cut.then(|| path.clone()))
+                })
+                .collect(),
+            Self::Trash(paths) => paths.clone(),
+            Self::DeleteTrash(items) => items.iter().map(|item| item.path.clone()).collect(),
+            Self::RestoreTrash { items, destination } => items
+                .iter()
+                .flat_map(|item| {
+                    let target = destination
+                        .as_ref()
+                        .map(|directory| {
+                            directory.join(
+                                item.original
+                                    .as_ref()
+                                    .unwrap_or(&item.path)
+                                    .file_name()
+                                    .unwrap_or_default(),
+                            )
+                        })
+                        .or(item.original.clone());
+                    std::iter::once(item.path.clone()).chain(target)
+                })
+                .collect(),
+            Self::Create { parent, name, .. } => vec![parent.join(name)],
+            Self::Rename { path, name } => vec![path.clone(), path.with_file_name(name)],
+            Self::Undo(records) => records
+                .iter()
+                .flat_map(|record| {
+                    std::iter::once(record.current.clone()).chain(record.original.clone())
+                })
+                .collect(),
+            Self::BatchRename(plan) => plan
+                .iter()
+                .flat_map(|item| [item.from.clone(), item.to.clone()])
+                .collect(),
+            // Successful compression records the actual exclusive output path.
+            Self::Compress(_) => vec![],
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictAction {
     Replace,

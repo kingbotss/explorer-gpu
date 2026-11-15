@@ -1,6 +1,6 @@
-use super::{Duplicates, Mode, Scope, Ordering, Instant, Duration};
-use std::prelude::v1::test;
+use super::{Duplicates, Duration, Instant, Mode, Ordering, Scope};
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext};
+use std::prelude::v1::test;
 use std::sync::atomic::AtomicUsize;
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 #[gpui::test]
@@ -40,7 +40,7 @@ fn duplicate_window_scans_recursively_and_copies_result_path(cx: &mut TestAppCon
         assert_eq!(view.report.groups[0].paths.len(), 2);
         assert!(view.options.recursive);
     });
-    let bounds = visual.debug_bounds("duplicate-copy-1").unwrap();
+    let bounds = visual.debug_bounds("duplicate-copy-path").unwrap();
     visual.simulate_click(bounds.center(), Modifiers::default());
     let copied = visual
         .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
@@ -70,9 +70,148 @@ fn changing_duplicate_options_cancels_old_scan_and_clears_results(cx: &mut TestA
         assert_eq!(view.options.mode, Mode::Name);
         assert_eq!(view.options.scope, Scope::Folders);
         assert!(!view.options.recursive);
-        assert!(view.rows.is_empty());
+        assert!(view.groups.is_empty());
         assert!(view.rx.is_none());
     });
     assert!(cancel.load(Ordering::Relaxed));
+    visual.update(|window, _| window.remove_window());
+}
+
+#[gpui::test]
+fn duplicate_groups_show_member_details_sort_filter_and_copy_selected_path(
+    cx: &mut TestAppContext,
+) {
+    let window = cx.add_window(|window, cx| Duplicates::new(std::env::temp_dir(), window, cx));
+    let view = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    let paths = |names: &[&str]| names.iter().map(std::path::PathBuf::from).collect();
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.apply_report(
+                super::Report {
+                    groups: vec![
+                        super::Group {
+                            folder: false,
+                            name: None,
+                            checksum: Some("a".repeat(64)),
+                            paths: paths(&["/one/Alpha.txt", "/two/Alpha.txt"]),
+                        },
+                        super::Group {
+                            folder: false,
+                            name: None,
+                            checksum: Some("b".repeat(64)),
+                            paths: paths(&["/one/Zeta.txt", "/two/Zeta.txt", "/three/Zeta.txt"]),
+                        },
+                    ],
+                    scanned: 5,
+                    ..Default::default()
+                },
+                cx,
+            )
+        })
+    });
+    visual.run_until_parked();
+    visual.read(|cx| assert_eq!(view.read(cx).groups, [1, 0]));
+    let sort = visual.debug_bounds("duplicates-sort").unwrap();
+    visual.simulate_click(sort.center(), Modifiers::default());
+    visual.read(|cx| assert_eq!(view.read(cx).groups, [0, 1]));
+    let group = visual.debug_bounds("duplicate-group-0").unwrap();
+    visual.simulate_click(group.center(), Modifiers::default());
+    let member = visual.debug_bounds("duplicate-path-1").unwrap();
+    visual.simulate_click(member.center(), Modifiers::default());
+    let copy = visual.debug_bounds("duplicate-copy-path").unwrap();
+    visual.simulate_click(copy.center(), Modifiers::default());
+    assert_eq!(
+        visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some("/two/Alpha.txt".into())
+    );
+    let checksum = visual.debug_bounds("duplicate-copy-checksum").unwrap();
+    visual.simulate_click(checksum.center(), Modifiers::default());
+    assert_eq!(
+        visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some("a".repeat(64))
+    );
+    visual.simulate_keystrokes("cmd-f");
+    visual.simulate_input("Zeta");
+    visual.read(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.groups, [1]);
+        assert_eq!(view.selected_group, Some(1));
+        assert_eq!(view.selected_path, Some(0));
+    });
+    visual.update(|window, _| window.remove_window());
+}
+
+#[gpui::test]
+fn stop_and_escape_cancel_scan_ignore_late_results_and_keep_completed_matches(
+    cx: &mut TestAppContext,
+) {
+    let window = cx.add_window(|window, cx| Duplicates::new(std::env::temp_dir(), window, cx));
+    let view = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    visual.simulate_resize(gpui::size(gpui::px(1020.), gpui::px(640.)));
+    let (tx, rx) = super::mpsc::channel();
+    let cancel = super::Arc::new(super::AtomicBool::new(false));
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.apply_report(
+                super::Report {
+                    groups: vec![super::Group {
+                        folder: true,
+                        name: None,
+                        checksum: None,
+                        paths: vec!["/one/folder".into(), "/two/folder".into()],
+                    }],
+                    ..Default::default()
+                },
+                cx,
+            );
+            view.rx = Some(rx);
+            view.cancel = cancel.clone();
+            cx.notify();
+        })
+    });
+    visual.run_until_parked();
+    let stop = visual.debug_bounds("duplicates-stop").unwrap();
+    assert!(
+        stop.bottom() < gpui::px(300.),
+        "Stop must stay visible in the fixed controls"
+    );
+    visual.simulate_click(stop.center(), Modifiers::default());
+    assert!(cancel.load(Ordering::Relaxed));
+    visual.read(|cx| assert!(view.read(cx).stopping));
+    tx.send(super::Event::Progress(super::Progress {
+        visited: 500,
+        ..Default::default()
+    }))
+    .unwrap();
+    tx.send(super::Event::Done(Ok(super::Report::default())))
+        .unwrap();
+    visual.update(|_, cx| view.update(cx, |view, cx| view.poll(cx)));
+    visual.read(|cx| {
+        let view = view.read(cx);
+        assert!(view.rx.is_none());
+        assert!(!view.stopping);
+        assert_eq!(view.report.groups.len(), 1);
+        assert!(view.notice.starts_with("Stopped."));
+    });
+    let (tx, rx) = super::mpsc::channel();
+    let escape_cancel = super::Arc::new(super::AtomicBool::new(false));
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.rx = Some(rx);
+            view.cancel = escape_cancel.clone();
+            view.focus.focus(window);
+            cx.notify();
+        })
+    });
+    visual.simulate_keystrokes("escape");
+    assert!(escape_cancel.load(Ordering::Relaxed));
+    drop(tx);
+    visual.update(|_, cx| view.update(cx, |view, cx| view.poll(cx)));
+    visual.read(|cx| {
+        assert!(view.read(cx).rx.is_none());
+        assert!(!view.read(cx).stopping);
+    });
     visual.update(|window, _| window.remove_window());
 }

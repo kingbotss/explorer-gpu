@@ -2042,6 +2042,9 @@ impl Explorer {
             }
             return;
         }
+        if self.tab().duplicates.is_some() && !(m.platform && matches!(k.key.as_str(), "q" | "w" | "t")) {
+            return;
+        }
         let typing = self.address.read(cx).focus.is_focused(window)
             || self.search.read(cx).focus.is_focused(window);
         if typing

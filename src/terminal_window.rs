@@ -105,7 +105,10 @@ impl TerminalWindow {
     }
     pub(crate) fn request_close(&mut self, reason: Pending, cx: &mut Context<Self>) {
         if self.alive {
-            if self.pending.is_none() || reason == Pending::Quit {
+            if self.pending.is_none()
+                || reason == Pending::Quit
+                || (reason == Pending::HostClose && self.pending == Some(Pending::Close))
+            {
                 self.pending = Some(reason);
             }
             cx.notify();

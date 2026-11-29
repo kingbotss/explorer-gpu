@@ -2696,6 +2696,8 @@ fn end_all_window_close_rechecks_transfer_blockers_before_stopping_shells(cx: &m
             w.left.update(cx, |v, cx| {
                 v.perform(super::Action::BuiltinTerminal, window, cx)
             });
+            w.left
+                .update(cx, |v, cx| v.perform(super::Action::CloseTab, window, cx));
             assert!(!w.request_close(window, cx));
             w.terminal_sessions(cx).pop().unwrap()
         })

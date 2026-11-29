@@ -191,6 +191,11 @@ enum SizeValue {
     Ready(fs::FolderSize),
     Failed(String),
 }
+#[derive(Clone, Copy)]
+enum FileScrollAxis {
+    Horizontal,
+    Vertical,
+}
 struct SizeWorker {
     cancel: Arc<AtomicBool>,
 }
@@ -413,6 +418,9 @@ pub struct Explorer {
     editing_address: bool,
     scroll: UniformListScrollHandle,
     files_horizontal_scroll: ScrollHandle,
+    files_scroll_gesture: Option<(FileScrollAxis, Instant)>,
+    files_scroll_touch: bool,
+    files_scroll_pending: Point<Pixels>,
     type_ahead: TypeAhead,
     clicks: RowClicks,
     deferred_listing: Option<Message>,
@@ -501,6 +509,9 @@ impl Explorer {
             editing_address: false,
             scroll: UniformListScrollHandle::new(),
             files_horizontal_scroll: ScrollHandle::new(),
+            files_scroll_gesture: None,
+            files_scroll_touch: false,
+            files_scroll_pending: Point::default(),
             type_ahead: TypeAhead::default(),
             clicks: RowClicks::for_system(native::double_click_interval()),
             deferred_listing: None,
@@ -926,6 +937,9 @@ impl Explorer {
         self.collapsed.clear();
         self.type_ahead.clear();
         self.files_horizontal_scroll = ScrollHandle::new();
+        self.files_scroll_gesture = None;
+        self.files_scroll_touch = false;
+        self.files_scroll_pending = Point::default();
         self.remember_layout();
         self.trace(&format!("navigate {:?}", path));
         self.cancel_sizes();
@@ -986,6 +1000,9 @@ impl Explorer {
         }
         self.type_ahead.clear();
         self.files_horizontal_scroll = ScrollHandle::new();
+        self.files_scroll_gesture = None;
+        self.files_scroll_touch = false;
+        self.files_scroll_pending = Point::default();
         self.clicks.clear();
         self.cancel_sizes();
         if !self.tab().is_tool() && !self.tabs[index].is_tool() {
@@ -4491,16 +4508,101 @@ impl Explorer {
             None => div().into_any_element(),
         }
     }
+    fn pan_files(
+        &mut self,
+        event: &ScrollWheelEvent,
+        delta: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now = Instant::now();
+        let lines = matches!(event.delta, ScrollDelta::Lines(_));
+        if lines
+            || matches!(event.touch_phase, TouchPhase::Started)
+            || self
+                .files_scroll_gesture
+                .is_some_and(|(_, last)| now.duration_since(last) > Duration::from_millis(250))
+        {
+            self.files_scroll_gesture = None;
+            self.files_scroll_pending = Point::default();
+            self.files_scroll_touch = !lines && matches!(event.touch_phase, TouchPhase::Started);
+        }
+        if delta.x == px(0.) && delta.y == px(0.) {
+            if matches!(event.touch_phase, TouchPhase::Ended) {
+                self.files_scroll_touch = false;
+                if let Some((axis, _)) = self.files_scroll_gesture {
+                    self.files_scroll_gesture = Some((axis, now));
+                }
+            }
+            return false;
+        }
+        // Wait for meaningful initial motion before locking a touch gesture.
+        // The first tiny sample can point sideways even during a vertical swipe.
+        let intent = if self.files_scroll_touch
+            && self.files_scroll_gesture.is_none()
+            && !event.modifiers.shift
+        {
+            self.files_scroll_pending += delta;
+            if self
+                .files_scroll_pending
+                .x
+                .abs()
+                .max(self.files_scroll_pending.y.abs())
+                < px(4.)
+            {
+                if matches!(event.touch_phase, TouchPhase::Ended) {
+                    self.files_scroll_touch = false;
+                }
+                return false;
+            }
+            self.files_scroll_pending
+        } else {
+            delta
+        };
+        let preferred = if event.modifiers.shift || intent.x.abs() > intent.y.abs() {
+            FileScrollAxis::Horizontal
+        } else {
+            FileScrollAxis::Vertical
+        };
+        let axis = if event.modifiers.shift {
+            FileScrollAxis::Horizontal
+        } else {
+            self.files_scroll_gesture
+                .map_or(preferred, |(axis, _)| axis)
+        };
+        if self.files_scroll_touch || self.files_scroll_gesture.is_some() {
+            self.files_scroll_gesture = Some((axis, now));
+        }
+        if matches!(event.touch_phase, TouchPhase::Ended) {
+            self.files_scroll_touch = false;
+        }
+        if matches!(axis, FileScrollAxis::Vertical) {
+            return false;
+        }
+        let dx = if event.modifiers.shift && delta.y.abs() > delta.x.abs() {
+            delta.y
+        } else {
+            delta.x
+        };
+        let old = self.files_horizontal_scroll.offset();
+        let maximum = self.files_horizontal_scroll.max_offset().width;
+        let x = (old.x + dx).clamp(-maximum, px(0.));
+        if x != old.x || old.y != px(0.) {
+            self.files_horizontal_scroll.set_offset(point(x, px(0.)));
+            cx.notify();
+        }
+        true
+    }
     fn files(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = self.palette();
         let view = self.view();
         let grid = !view.details();
         let count = self.visible.len();
         let rows = count.div_ceil(view.columns());
+        let scroll_view = cx.entity().downgrade();
         let mut area = div()
             .id("files-area")
+            .relative()
             .overflow_hidden()
-            .overflow_x_scroll()
             .track_scroll(&self.files_horizontal_scroll)
             .debug_selector(|| "files-area".to_owned())
             .flex()
@@ -4654,7 +4756,32 @@ impl Explorer {
                         }),
                 )
             });
-        // A vertical wheel reaching the bottom must not become a horizontal pan.
+        // Keep the viewport clipped and stationary. GPUI's default nested axis
+        // scrollers otherwise apply tiny X drift even during a vertical gesture.
+        area = area.child(
+            canvas(
+                |_, window, _| {
+                    window.insert_hitbox(window.content_mask().bounds, HitboxBehavior::Normal)
+                },
+                move |_, hitbox, window, _| {
+                    let scroll_view = scroll_view.clone();
+                    let line_height = window.line_height();
+                    window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture && hitbox.should_handle_scroll(window) {
+                            let delta = event.delta.pixel_delta(line_height);
+                            let horizontal = scroll_view
+                                .update(cx, |this, cx| this.pan_files(event, delta, cx))
+                                .unwrap_or(false);
+                            if horizontal {
+                                cx.stop_propagation();
+                            }
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
         area.style().restrict_scroll_to_axis = Some(true);
         area
     }

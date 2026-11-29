@@ -2783,3 +2783,172 @@ fn cancelling_quit_invalidates_queued_end_all_and_next_quit_reviews_again(cx: &m
     quit::drain();
     assert!(quit::idle());
 }
+
+#[gpui::test]
+fn vertical_trackpad_motion_with_sideways_drift_keeps_columns_in_place(cx: &mut TestAppContext) {
+    let mut f = scroll_fixture(cx);
+    let area = f.visual.debug_bounds("files-area").unwrap();
+    for _ in 0..12 {
+        wheel(&mut f, gpui::ScrollDelta::Pixels(point(px(-4.), px(-80.))));
+    }
+    f.visual.read(|cx| {
+        let v = f.view.read(cx);
+        assert!(v.scroll.0.borrow().base_handle.offset().y < px(0.));
+        assert_eq!(
+            v.files_horizontal_scroll.offset().x,
+            px(0.),
+            "Small trackpad X drift during a vertical scroll must not pan columns"
+        );
+    });
+    assert_eq!(f.visual.debug_bounds("files-area").unwrap(), area);
+}
+#[gpui::test]
+fn short_folder_vertical_overscroll_does_not_push_file_names_sideways(cx: &mut TestAppContext) {
+    let mut f = scroll_fixture(cx);
+    let view = f.view.clone();
+    let entries = f.visual.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let entries = v.tab().entries[..8].to_vec();
+            v.tab_mut().entries.clear();
+            v.tab_mut().loading = true;
+            v.rebuild(cx);
+            entries
+        })
+    });
+    for _ in 0..6 {
+        wheel(&mut f, gpui::ScrollDelta::Pixels(point(px(-8.), px(-100.))));
+    }
+    f.visual
+        .read(|cx| assert_eq!(view.read(cx).files_horizontal_scroll.offset().x, px(0.)));
+    f.visual.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.tab_mut().entries = entries;
+            v.tab_mut().loading = false;
+            v.rebuild(cx);
+        })
+    });
+    for _ in 0..12 {
+        wheel(&mut f, gpui::ScrollDelta::Pixels(point(px(-8.), px(-100.))));
+    }
+    f.visual.read(|cx| {
+        assert_eq!(
+            view.read(cx).files_horizontal_scroll.offset().x,
+            px(0.),
+            "A folder that already fits vertically must stay aligned during downward scroll"
+        )
+    });
+}
+
+#[gpui::test]
+fn deliberate_horizontal_motion_ignores_small_vertical_drift_and_other_regions(
+    cx: &mut TestAppContext,
+) {
+    let mut f = scroll_fixture(cx);
+    let view = f.view.clone();
+    let top = f
+        .visual
+        .read(|cx| view.read(cx).scroll.0.borrow().base_handle.offset().y);
+    wheel(&mut f, gpui::ScrollDelta::Pixels(point(px(-140.), px(-3.))));
+    let horizontal = f.visual.read(|cx| {
+        let v = view.read(cx);
+        assert_eq!(v.scroll.0.borrow().base_handle.offset().y, top);
+        assert!(v.files_horizontal_scroll.offset().x < px(0.));
+        v.files_horizontal_scroll.offset().x
+    });
+    wheel(&mut f, gpui::ScrollDelta::Pixels(point(px(-3.), px(-80.))));
+    f.visual
+        .read(|cx| assert_eq!(view.read(cx).files_horizontal_scroll.offset().x, horizontal));
+    let area = f.visual.debug_bounds("files-area").unwrap();
+    let outside = point(area.left() - px(15.), area.top() + px(60.));
+    f.visual
+        .simulate_mouse_move(outside, None, Modifiers::none());
+    f.visual.simulate_event(gpui::ScrollWheelEvent {
+        position: outside,
+        delta: gpui::ScrollDelta::Pixels(point(px(-100.), px(0.))),
+        ..Default::default()
+    });
+    f.visual
+        .read(|cx| assert_eq!(view.read(cx).files_horizontal_scroll.offset().x, horizontal));
+}
+fn touch_file_scroll(f: &mut Fixture, x: f32, y: f32, phase: gpui::TouchPhase) {
+    let area = f.visual.debug_bounds("files-area").unwrap();
+    let position = point(area.left() + px(80.), area.top() + px(100.));
+    f.visual
+        .simulate_mouse_move(position, None, Modifiers::none());
+    f.visual.simulate_event(gpui::ScrollWheelEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(point(px(x), px(y))),
+        touch_phase: phase,
+        ..Default::default()
+    });
+    f.visual.run_until_parked();
+}
+#[gpui::test]
+fn touch_scroll_locks_vertical_intent_through_sideways_momentum_and_resets_for_new_gesture(
+    cx: &mut TestAppContext,
+) {
+    let mut f = scroll_fixture(cx);
+    let view = f.view.clone();
+    touch_file_scroll(&mut f, -0.5, 0., gpui::TouchPhase::Started);
+    touch_file_scroll(&mut f, -1., -80., gpui::TouchPhase::Moved);
+    touch_file_scroll(&mut f, 0., 0., gpui::TouchPhase::Ended);
+    touch_file_scroll(&mut f, -3., 0., gpui::TouchPhase::Moved);
+    f.visual.read(|cx| {
+        let v = view.read(cx);
+        assert_eq!(v.files_horizontal_scroll.offset().x, px(0.));
+        assert!(v.scroll.0.borrow().base_handle.offset().y < px(0.));
+    });
+    let y = f
+        .visual
+        .read(|cx| view.read(cx).scroll.0.borrow().base_handle.offset().y);
+    touch_file_scroll(&mut f, -100., -1., gpui::TouchPhase::Started);
+    f.visual.read(|cx| {
+        let v = view.read(cx);
+        assert!(v.files_horizontal_scroll.offset().x < px(0.));
+        assert_eq!(v.scroll.0.borrow().base_handle.offset().y, y);
+    });
+    touch_file_scroll(&mut f, 0., 0., gpui::TouchPhase::Ended);
+}
+#[gpui::test]
+fn grouped_vertical_trackpad_drift_and_shift_wheel_use_separate_axes(cx: &mut TestAppContext) {
+    let mut f = scroll_fixture(cx);
+    let view = f.view.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.perform(super::Action::GroupExtension, window, cx)
+        })
+    });
+    for _ in 0..8 {
+        wheel(&mut f, gpui::ScrollDelta::Pixels(point(px(-5.), px(-120.))));
+    }
+    f.visual.read(|cx| {
+        let v = view.read(cx);
+        assert_eq!(v.files_horizontal_scroll.offset().x, px(0.));
+        assert!(v.grouped_scroll.logical_scroll_top().item_ix > 0);
+    });
+    let top = f
+        .visual
+        .read(|cx| view.read(cx).grouped_scroll.logical_scroll_top());
+    let area = f.visual.debug_bounds("files-area").unwrap();
+    let position = area.center();
+    let modifiers = Modifiers {
+        shift: true,
+        ..Modifiers::none()
+    };
+    f.visual.simulate_mouse_move(position, None, modifiers);
+    f.visual.simulate_event(gpui::ScrollWheelEvent {
+        position,
+        modifiers,
+        delta: gpui::ScrollDelta::Lines(point(0., -4.)),
+        ..Default::default()
+    });
+    f.visual.read(|cx| {
+        let v = view.read(cx);
+        assert!(v.files_horizontal_scroll.offset().x < px(0.));
+        assert_eq!(v.grouped_scroll.logical_scroll_top().item_ix, top.item_ix);
+        assert_eq!(
+            v.grouped_scroll.logical_scroll_top().offset_in_item,
+            top.offset_in_item
+        );
+    });
+}

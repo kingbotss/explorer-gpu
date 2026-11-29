@@ -2,7 +2,7 @@
 
 A native Rust + GPUI file manager with a Windows 11 Explorer-style interface: neutral surfaces, compact tabs and command bar, yellow folder icons, a navigation tree, details/grid views, and an optional preview pane. GPUI renders the interface directly; there is no browser or webview.
 
-**Version 0.10.3 built.** Adds End all sessions choices when closing Explorer windows or quitting the app. Tracks each terminal’s current local working directory after `cd`, including nested shells, and updates tab labels, the Tabs list, and new-terminal destinations. Includes keyboard tab switching, the Tabs menu beside Tools, and unique terminal session IDs. Terminals remain independent even when opened in the same folder. Media viewers navigate between images, videos, and audio in the same folder, with expanded format recognition and an optional cancellable FFmpeg fallback for files macOS cannot decode. Compiler checks and all 346 tests pass (170 core, 11 worker, 19 native-operation, and 146 rendered GPUI tests), including real FFmpeg conversion tests. The optimized release, ad hoc app signature, and DMG checksum are verified; the installer is `dist/Explorer-0.10.3-macOS.dmg`. Full Windows Explorer/Finder parity and Windows builds are not claimed.
+**Version 0.10.4 built.** Fixes sideways column drift during vertical trackpad scrolling, including loading/short folders and momentum. Adds End all sessions choices when closing Explorer windows or quitting the app. Tracks each terminal’s current local working directory after `cd`, including nested shells, and updates tab labels, the Tabs list, and new-terminal destinations. Includes keyboard tab switching, the Tabs menu beside Tools, and unique terminal session IDs. Terminals remain independent even when opened in the same folder. Media viewers navigate between images, videos, and audio in the same folder, with expanded format recognition and an optional cancellable FFmpeg fallback for files macOS cannot decode. Compiler checks and all 351 tests pass (170 core, 11 worker, 19 native-operation, and 151 rendered GPUI tests), including real FFmpeg conversion tests. The optimized release, ad hoc app signature, and DMG checksum are verified; the installer is `dist/Explorer-0.10.4-macOS.dmg`. Full Windows Explorer/Finder parity and Windows builds are not claimed.
 
 ## Run
 
@@ -107,6 +107,9 @@ Capture needs macOS screen-recording permission. Explorer requests it only when 
 
 ## Views, Open With, and archives
 
+Vertical trackpad scrolling keeps file columns aligned, including at the end of a list and while a folder loads. Use a deliberate horizontal gesture or Shift + mouse wheel to pan wide columns. Column headers and rows move together within the file pane.
+
+
 Use the command bar's **View** menu for layouts, **Group by…**, and **Choose columns…**. Group headers show item counts and collapse on click. Repeating a letter still cycles through matching names in every view, including collapsed groups. Each folder remembers its presentation; existing saved layouts migrate automatically.
 
 Right-click a file or selection and choose **Open With…** for applications registered by macOS, with the default application listed first. **Choose another application…** opens a system picker for an `.app` bundle. This opens the selected files with that application without changing system file associations. Launch errors appear in Explorer, and launching runs outside the UI thread.
@@ -162,6 +165,7 @@ Use **Tabs** beside **Tools** to list every open tab, including those beyond the
 | Move to Trash | Command Backspace |
 | Properties / refresh | Command I / Command R |
 | Details / grid | Command 1 / Command 2 |
+| Pan wide columns horizontally | Horizontal gesture / Shift + mouse wheel |
 | Hidden files / preview pane | Shift Command . / Shift Command P |
 
 ## Verification

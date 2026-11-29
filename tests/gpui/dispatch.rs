@@ -2531,3 +2531,253 @@ fn cd_updates_tab_metadata_and_new_terminal_targets_without_changing_other_sessi
         });
     }
 }
+
+#[gpui::test]
+fn end_all_on_window_close_stops_hidden_pane_sessions_and_preserves_other_windows(
+    cx: &mut TestAppContext,
+) {
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let root = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    let terminals = visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            if !w.split {
+                w.toggle(window, cx);
+            }
+            w.left.update(cx, |v, cx| {
+                v.perform(super::Action::BuiltinTerminal, window, cx);
+                v.perform(super::Action::NewTab, window, cx);
+            });
+            w.right.as_ref().unwrap().update(cx, |v, cx| {
+                v.perform(super::Action::BuiltinTerminal, window, cx)
+            });
+            w.toggle(window, cx);
+            assert!(!w.split);
+            w.terminal_sessions(cx)
+        })
+    });
+    let other_window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let other_root = other_window.root(cx).unwrap();
+    let mut other_visual = VisualTestContext::from_window(*other_window, cx);
+    let other = other_visual.update(|window, cx| {
+        other_root.update(cx, |w, cx| {
+            w.left.update(cx, |v, cx| {
+                v.perform(super::Action::BuiltinTerminal, window, cx)
+            });
+            w.terminal_sessions(cx).pop().unwrap()
+        })
+    });
+    visual.update(|window, cx| root.update(cx, |w, cx| assert!(!w.request_close(window, cx))));
+    let cancel = visual.debug_bounds("terminal-cancel-close").unwrap();
+    visual.simulate_click(cancel.center(), Modifiers::none());
+    visual.read(|cx| {
+        let w = root.read(cx);
+        assert!(!w.closing);
+        assert!(!w.ending_all);
+        assert!(terminals.iter().all(|t| t.read(cx).running()));
+    });
+    visual.update(|window, cx| root.update(cx, |w, cx| assert!(!w.request_close(window, cx))));
+    let all = visual.debug_bounds("terminal-end-all").unwrap();
+    visual.simulate_click(all.center(), Modifiers::none());
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while cx.read(|cx| cx.windows().len()) == 2 {
+        visual.update(|window, cx| {
+            for terminal in &terminals {
+                terminal.update(cx, |t, cx| t.test_poll(window, cx));
+            }
+        });
+        visual.run_until_parked();
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    cx.read(|cx| assert!(terminals.iter().all(|t| !t.read(cx).running())));
+    other_visual
+        .update(|_, cx| other.update(cx, |t, cx| t.test_send("printf 'OTHER_%s\\n' ALIVE\r", cx)));
+    loop {
+        other_visual.update(|window, cx| other.update(cx, |t, cx| t.test_poll(window, cx)));
+        if other_visual.read(|cx| other.read(cx).test_text().contains("OTHER_ALIVE")) {
+            break;
+        }
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    other_visual.read(|cx| assert!(other.read(cx).running()));
+    other_visual.update(|window, _| window.remove_window());
+}
+#[gpui::test]
+fn quit_end_all_stops_sessions_across_windows_after_one_confirmation(cx: &mut TestAppContext) {
+    use crate::editor_quit::testing as quit;
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let root = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    let terminals = visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            if !w.split {
+                w.toggle(window, cx);
+            }
+            w.left.update(cx, |v, cx| {
+                v.perform(super::Action::BuiltinTerminal, window, cx);
+                v.perform(super::Action::NewTab, window, cx);
+            });
+            w.right.as_ref().unwrap().update(cx, |v, cx| {
+                v.perform(super::Action::BuiltinTerminal, window, cx)
+            });
+            w.toggle(window, cx);
+            w.terminal_sessions(cx)
+        })
+    });
+    let other_window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let other_root = other_window.root(cx).unwrap();
+    let mut other_visual = VisualTestContext::from_window(*other_window, cx);
+    let other = other_visual.update(|window, cx| {
+        other_root.update(cx, |w, cx| {
+            w.left.update(cx, |v, cx| {
+                v.perform(super::Action::BuiltinTerminal, window, cx)
+            });
+            w.terminal_sessions(cx)
+        })
+    });
+    cx.update(|cx| quit::install(cx));
+    assert_eq!(quit::request(), 0);
+    quit::drain();
+    visual.run_until_parked();
+    other_visual.run_until_parked();
+    if let Some(all) = visual.debug_bounds("terminal-end-all") {
+        visual.simulate_click(all.center(), Modifiers::none());
+    } else {
+        let all = other_visual.debug_bounds("terminal-end-all").unwrap();
+        other_visual.simulate_click(all.center(), Modifiers::none());
+    }
+    quit::drain();
+    // A late callback from a stale Cancel button cannot undo an accepted shutdown.
+    visual.update(|_, cx| terminals[0].update(cx, |t, cx| t.test_cancel(cx)));
+    quit::drain();
+    assert!(crate::editor_quit::ending_all_terminals());
+    assert_eq!(
+        quit::terminated(),
+        0,
+        "UI must wait for child cleanup before terminating"
+    );
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while quit::terminated() == 0 {
+        visual.update(|window, cx| {
+            for terminal in &terminals {
+                terminal.update(cx, |t, cx| t.test_poll(window, cx));
+            }
+        });
+        other_visual.update(|window, cx| {
+            for terminal in &other {
+                terminal.update(cx, |t, cx| t.test_poll(window, cx));
+            }
+        });
+        quit::drain();
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    cx.read(|cx| {
+        assert!(
+            terminals
+                .iter()
+                .chain(other.iter())
+                .all(|t| !t.read(cx).running())
+        )
+    });
+    assert_eq!(quit::terminated(), 1);
+    visual.update(|window, _| window.remove_window());
+    other_visual.update(|window, _| window.remove_window());
+}
+#[gpui::test]
+fn end_all_window_close_rechecks_transfer_blockers_before_stopping_shells(cx: &mut TestAppContext) {
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let root = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    let terminal = visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            w.left.update(cx, |v, cx| {
+                v.perform(super::Action::BuiltinTerminal, window, cx)
+            });
+            assert!(!w.request_close(window, cx));
+            w.terminal_sessions(cx).pop().unwrap()
+        })
+    });
+    let (_tx, rx) = std::sync::mpsc::channel();
+    visual.update(|_, cx| {
+        root.update(cx, |w, cx| {
+            w.left.update(cx, |v, cx| {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                v.running = Some(super::Running {
+                    size_paths: vec![],
+                    cancel: cancel.clone(),
+                    control: std::sync::Arc::new(crate::jobs::Control::new(cancel, true)),
+                    rx,
+                    label: "Working".into(),
+                    bytes: 0,
+                    worker: None,
+                    cut_clipboard_version: None,
+                });
+                cx.notify();
+            })
+        })
+    });
+    visual.run_until_parked();
+    let all = visual.debug_bounds("terminal-end-all").unwrap();
+    visual.simulate_click(all.center(), Modifiers::none());
+    visual.read(|cx| {
+        let w = root.read(cx);
+        assert!(!w.ending_all);
+        assert!(!w.closing);
+        assert!(w.left.read(cx).queue_visible);
+    });
+    // A live command proves the bulk action did not send close to the shell.
+    visual.update(|_, cx| {
+        terminal.update(cx, |t, cx| {
+            t.test_send("printf 'BLOCKED_%s\\n' ALIVE\r", cx)
+        })
+    });
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        visual.update(|window, cx| terminal.update(cx, |t, cx| t.test_poll(window, cx)));
+        if visual.read(|cx| terminal.read(cx).test_text().contains("BLOCKED_ALIVE")) {
+            break;
+        }
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    visual.update(|window, cx| {
+        root.update(cx, |w, cx| w.left.update(cx, |v, _| v.running = None));
+        window.remove_window();
+    });
+}
+#[gpui::test]
+fn cancelling_quit_invalidates_queued_end_all_and_next_quit_reviews_again(cx: &mut TestAppContext) {
+    use crate::editor_quit::testing as quit;
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let terminal = f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.perform(super::Action::BuiltinTerminal, window, cx);
+            v.tab().terminal.clone().unwrap()
+        })
+    });
+    cx.update(|cx| quit::install(cx));
+    assert_eq!(quit::request(), 0);
+    quit::drain();
+    crate::editor_quit::end_all_terminals();
+    assert!(crate::editor_quit::ending_all_terminals());
+    crate::editor_quit::cancel_review();
+    quit::drain();
+    assert!(quit::idle());
+    assert!(!crate::editor_quit::ending_all_terminals());
+    f.visual
+        .update(|window, cx| terminal.update(cx, |t, cx| t.test_poll(window, cx)));
+    f.visual.read(|cx| assert!(terminal.read(cx).running()));
+    assert_eq!(quit::terminated(), 0);
+    assert_eq!(quit::request(), 0);
+    quit::drain();
+    assert!(!crate::editor_quit::ending_all_terminals());
+    assert!(f.visual.debug_bounds("terminal-end-all").is_some());
+    let cancel = f.point("terminal-cancel-close");
+    f.click(cancel, Modifiers::none(), 1, false);
+    quit::drain();
+    assert!(quit::idle());
+}

@@ -160,6 +160,10 @@ fn terminal_close_can_be_cancelled_without_ending_the_session(cx: &mut TestAppCo
         assert!(v.pending == Some(Pending::Close));
         assert!(v.alive);
     });
+    assert!(
+        f.visual.debug_bounds("terminal-end-all").is_none(),
+        "Closing one tab must not offer to end unrelated sessions"
+    );
     f.click("terminal-cancel-close");
     f.visual.read(|cx| {
         let v = f.view.read(cx);

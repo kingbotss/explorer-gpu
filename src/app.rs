@@ -219,6 +219,7 @@ enum ExplorerEvent {
     Split,
     TabChanged,
     TerminalsChanged,
+    EndAllTerminals,
     CancelClose,
 }
 impl EventEmitter<ExplorerEvent> for Explorer {}
@@ -1151,6 +1152,7 @@ impl Explorer {
                         use crate::terminal_window::TerminalEvent;
                         match event {
                             TerminalEvent::New(path) => this.terminal_tab(path.clone(), window, cx),
+                            TerminalEvent::EndAll => cx.emit(ExplorerEvent::EndAllTerminals),
                             TerminalEvent::DirectoryChanged(path) => {
                                 if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
                                     tab.path = path.clone();
@@ -6250,6 +6252,7 @@ fn detail(label: &str, value: String, p: Palette) -> Div {
 
 pub struct Workspace {
     closing: bool,
+    ending_all: bool,
     left: Entity<Explorer>,
     right: Option<Entity<Explorer>>,
     split: bool,
@@ -6282,6 +6285,7 @@ impl Workspace {
         .detach();
         let mut workspace = Self {
             closing: false,
+            ending_all: false,
             left,
             right: None,
             split: false,
@@ -6305,7 +6309,16 @@ impl Workspace {
                 self.tools_open = false;
                 cx.notify();
             }
-            ExplorerEvent::CancelClose => self.closing = false,
+            ExplorerEvent::CancelClose => {
+                self.closing = false;
+                self.ending_all = false;
+            }
+            ExplorerEvent::EndAllTerminals => {
+                self.ending_all = true;
+                if self.request_close(window, cx) {
+                    window.remove_window();
+                }
+            }
             ExplorerEvent::TerminalsChanged if self.closing => {
                 if self.request_close(window, cx) {
                     window.remove_window();
@@ -6341,10 +6354,41 @@ impl Workspace {
         }
         false
     }
+    fn terminal_sessions(&self, cx: &App) -> Vec<Entity<crate::terminal_window::TerminalWindow>> {
+        std::iter::once(&self.left)
+            .chain(self.right.iter())
+            .flat_map(|pane| {
+                pane.read(cx)
+                    .tabs
+                    .iter()
+                    .filter_map(|t| t.terminal.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.allow_close(cx) {
             self.closing = false;
+            self.ending_all = false;
             return false;
+        }
+        if self.ending_all {
+            let terminals = self.terminal_sessions(cx);
+            let mut waiting = false;
+            for terminal in terminals {
+                if terminal.read(cx).running() {
+                    waiting = true;
+                    terminal.update(cx, |t, cx| {
+                        t.end_for(crate::terminal_window::Pending::HostClose, cx)
+                    });
+                }
+            }
+            self.closing = waiting;
+            if !waiting {
+                self.ending_all = false;
+            }
+            cx.notify();
+            return !waiting;
         }
         if self.review_terminal(crate::terminal_window::Pending::HostClose, window, cx) {
             self.closing = true;
@@ -6969,6 +7013,7 @@ pub fn review_terminal_quit(cx: &mut App) -> Option<AnyWindowHandle> {
         let found = if let Some(w) = host.downcast::<Workspace>() {
             w.update(cx, |w, window, cx| {
                 w.closing = false;
+                w.ending_all = false;
                 w.review_terminal(crate::terminal_window::Pending::Quit, window, cx)
             })
             .unwrap_or(false)
@@ -6992,6 +7037,7 @@ pub fn clear_terminal_quit_prompts(cx: &mut App) {
         if let Some(w) = host.downcast::<Workspace>() {
             let _ = w.update(cx, |w, _, _| {
                 w.closing = false;
+                w.ending_all = false;
                 panes.push(w.left.clone());
                 panes.extend(w.right.iter().cloned());
             });
@@ -7010,4 +7056,32 @@ pub fn clear_terminal_quit_prompts(cx: &mut App) {
             }
         }
     }
+}
+
+// Application-quit bulk approval is reviewed outside window/event-handler borrows.
+pub fn end_all_terminal_quit(cx: &mut App) -> Option<AnyWindowHandle> {
+    let mut first = None;
+    for host in cx.windows() {
+        let mut terminals = Vec::new();
+        if let Some(window) = host.downcast::<Workspace>() {
+            let _ = window.update(cx, |w, _, cx| {
+                w.closing = false;
+                w.ending_all = false;
+                terminals = w.terminal_sessions(cx);
+            });
+        } else if let Some(window) = host.downcast::<Explorer>() {
+            let _ = window.update(cx, |w, _, _| {
+                terminals = w.tabs.iter().filter_map(|t| t.terminal.clone()).collect()
+            });
+        }
+        for terminal in terminals {
+            if terminal.read(cx).running() {
+                first.get_or_insert(host);
+                terminal.update(cx, |t, cx| {
+                    t.end_for(crate::terminal_window::Pending::Quit, cx)
+                });
+            }
+        }
+    }
+    first
 }

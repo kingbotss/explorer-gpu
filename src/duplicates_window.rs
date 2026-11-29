@@ -151,8 +151,7 @@ impl Duplicates {
         let options = self.options;
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
-        self.notice =
-            "Scanning… Stop or press Esc to stop. Previous results remain until completion.".into();
+        self.notice = "Scanning… Stop or press Esc to show the duplicates found so far.".into();
         std::thread::spawn(move || {
             let mut last = Instant::now();
             let result = duplicates::scan(&root, options, &cancel, |progress| {
@@ -169,7 +168,7 @@ impl Duplicates {
         if self.rx.is_some() && !self.stopping {
             self.cancel.store(true, Ordering::Relaxed);
             self.stopping = true;
-            self.notice = "Stopping scan…".into();
+            self.notice = "Stopping… collecting the duplicates found so far.".into();
             cx.notify();
         }
     }
@@ -219,9 +218,15 @@ impl Duplicates {
     }
     fn apply_report(&mut self, report: Report, cx: &mut Context<Self>) {
         self.notice = format!(
-            "{} groups · {} matching paths · {} entries scanned · {} skipped{}",
+            "{}{} groups · {} matching paths · {} items checked · {} entries found · {} skipped{}",
+            if report.stopped {
+                "Stopped · PARTIAL · "
+            } else {
+                ""
+            },
             report.groups.len(),
             report.groups.iter().map(|g| g.paths.len()).sum::<usize>(),
+            report.checked,
             report.scanned,
             report.skipped,
             if report.truncated {
@@ -263,13 +268,21 @@ impl Duplicates {
                 Event::Progress(_) => {}
                 Event::Done(result) => {
                     self.rx = None;
-                    if self.stopping || self.cancel.load(Ordering::Relaxed) {
-                        self.notice =
-                            "Stopped. Previous results were kept; no files were changed.".into();
-                    } else {
-                        match result {
-                            Ok(report) => self.apply_report(report, cx),
-                            Err(error) => self.notice = error.to_string(),
+                    match result {
+                        Ok(mut report) => {
+                            // A completed report may have been queued just before Stop.
+                            // It still contains verified matches from this scan.
+                            report.stopped |= self.stopping || self.cancel.load(Ordering::Relaxed);
+                            self.apply_report(report, cx);
+                        }
+                        Err(error) => {
+                            self.notice = if self.stopping {
+                                format!(
+                                    "Stopped; unable to collect partial results: {error}. Previous results remain."
+                                )
+                            } else {
+                                error.to_string()
+                            }
                         }
                     }
                     self.stopping = false;
@@ -676,6 +689,8 @@ impl Duplicates {
                         d.child(div().flex_1().p_4().text_color(rgb(p.muted)).child(
                             if self.rx.is_some() {
                                 "Scanning… Results appear when the scan completes."
+                            } else if self.report.stopped && self.report.groups.is_empty() {
+                                "Scan stopped. No duplicate matches were found before stopping."
                             } else if self.report.groups.is_empty() {
                                 "No duplicate groups. Choose matching options and scan."
                             } else {

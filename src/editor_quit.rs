@@ -35,7 +35,9 @@ enum MainTask {
 }
 enum Review {
     Ready,
+    Media,
     Editor(AnyWindowHandle),
+    Terminal(AnyWindowHandle),
     Busy(AnyWindowHandle),
 }
 unsafe extern "C" {
@@ -192,7 +194,10 @@ fn run_task(task: MainTask) {
                     .flatten()
             });
             if let Some(app) = app {
-                let _ = app.update(crate::editor_window::clear_quit_prompts);
+                let _ = app.update(|cx| {
+                    crate::editor_window::clear_quit_prompts(cx);
+                    crate::terminal_window::clear_quit_prompts(cx);
+                });
             }
         }
         MainTask::Review(generation) => {
@@ -213,9 +218,14 @@ fn run_task(task: MainTask) {
                 app.update(|cx| {
                     if let Some(window) = crate::app::quit_blocker(cx) {
                         crate::editor_window::clear_quit_prompts(cx);
+                        crate::terminal_window::clear_quit_prompts(cx);
                         Review::Busy(window)
                     } else if let Some(window) = crate::editor_window::review_quit(cx) {
                         Review::Editor(window)
+                    } else if let Some(window) = crate::terminal_window::review_quit(cx) {
+                        Review::Terminal(window)
+                    } else if !crate::native::prepare_media_quit() {
+                        Review::Media
                     } else {
                         Review::Ready
                     }
@@ -223,6 +233,16 @@ fn run_task(task: MainTask) {
             }));
             match result {
                 Ok(Ok(Review::Ready)) => approve(generation),
+                Ok(Ok(Review::Media)) => {
+                    // Let the worker kill/reap its decoder; keep AppKit and GPUI responsive.
+                    let _ = app.update(|cx| {
+                        cx.spawn(async move |cx| {
+                            gpui::Timer::after(std::time::Duration::from_millis(25)).await;
+                            let _ = cx.update(continue_review);
+                        })
+                        .detach();
+                    });
+                }
                 Ok(Ok(Review::Editor(window))) => {
                     trace("quit awaiting an editor decision");
                     reveal(&app, window);
@@ -230,6 +250,10 @@ fn run_task(task: MainTask) {
                 Ok(Ok(Review::Busy(window))) => {
                     reset();
                     trace("quit cancelled: transfers are running or queued");
+                    reveal(&app, window);
+                }
+                Ok(Ok(Review::Terminal(window))) => {
+                    trace("quit awaiting a terminal decision");
                     reveal(&app, window);
                 }
                 Ok(Err(_)) => {

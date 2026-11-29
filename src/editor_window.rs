@@ -166,8 +166,17 @@ pub struct CodeEditor {
     saving: bool,
 }
 pub fn open(path: &Path, cx: &mut App) -> io::Result<()> {
+    open_at(path, None, None, cx)
+}
+pub fn open_at(
+    path: &Path,
+    line_col: Option<(usize, usize)>,
+    search_query: Option<&str>,
+    cx: &mut App,
+) -> io::Result<()> {
     crate::editor_quit::install(cx)?;
     let path = std::fs::canonicalize(path)?;
+    let search_owned = search_query.map(str::to_owned);
     for handle in cx.windows() {
         if let Some(handle) = handle.downcast::<CodeEditor>() {
             let same = handle
@@ -175,7 +184,10 @@ pub fn open(path: &Path, cx: &mut App) -> io::Result<()> {
                 .map(|editor| editor.document.path == path)
                 .unwrap_or(false);
             if same {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                let _ = handle.update(cx, |editor, window, cx| {
+                    window.activate_window();
+                    editor.apply_jump(line_col, search_owned.as_deref(), window, cx);
+                });
                 return Ok(());
             }
         }
@@ -195,7 +207,13 @@ pub fn open(path: &Path, cx: &mut App) -> io::Result<()> {
             }),
             ..Default::default()
         },
-        |window, cx| cx.new(|cx| CodeEditor::new(document, window, cx)),
+        |window, cx| {
+            cx.new(|cx| {
+                let mut editor = CodeEditor::new(document, window, cx);
+                editor.apply_jump(line_col, search_owned.as_deref(), window, cx);
+                editor
+            })
+        },
     )
     .map_err(|error| io::Error::other(error.to_string()))?;
     crate::native::set_main_window_count(cx.windows().len());
@@ -349,6 +367,56 @@ impl CodeEditor {
         self.reveal = true;
         self.notice = None;
         cx.notify();
+    }
+    fn apply_jump(
+        &mut self,
+        line_col: Option<(usize, usize)>,
+        search_query: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(q) = search_query.filter(|q| !q.is_empty()) {
+            self.find = true;
+            self.query
+                .update(cx, |input, cx| input.set(q.to_owned(), cx));
+        }
+        if let Some((line, column)) = line_col {
+            let line = line.max(1);
+            let column = column.max(1);
+            self.goto
+                .update(cx, |input, cx| input.set(format!("{line}:{column}"), cx));
+            let rows = rows(&self.document.buffer.text.value, None);
+            if let Some(row) = rows.iter().find(|row| row.line == line) {
+                let end = rows
+                    .iter()
+                    .rev()
+                    .find(|r| r.line == line)
+                    .unwrap()
+                    .range
+                    .end;
+                let source = &self.document.buffer.text.value[row.range.start..end];
+                let index = source
+                    .char_indices()
+                    .nth(column - 1)
+                    .map_or(end, |(i, _)| row.range.start + i);
+                let mut match_end = index;
+                if let Some(q) = search_query.filter(|q| !q.is_empty()) {
+                    let q_chars = q.chars().count();
+                    let tail = &self.document.buffer.text.value[index..];
+                    let candidate: String = tail.chars().take(q_chars).collect();
+                    if candidate.to_lowercase() == q.to_lowercase() {
+                        match_end = index + candidate.len();
+                        self.query.update(cx, |input, cx| input.set(candidate, cx));
+                    }
+                }
+                self.document.buffer.text.anchor = index;
+                self.document.buffer.text.cursor = match_end;
+                self.reveal = true;
+                self.notice = Some(format!("Line {line}, column {column}"));
+                self.focus.focus(window);
+                cx.notify();
+            }
+        }
     }
     fn completed_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_recovery();

@@ -20,6 +20,7 @@ impl AssetSource for Assets {
             "image" => {
                 "<rect x='3' y='3' width='18' height='18' rx='2'/><circle cx='8' cy='8' r='1.5'/><path d='m3 17 5-5 4 4 4-6 5 7'/>"
             }
+            "camera" => "<path d='M3 7h4l2-3h6l2 3h4v14H3Z'/><circle cx='12' cy='13' r='4'/>",
             "video" => {
                 "<rect x='3' y='5' width='13' height='14' rx='2'/><path d='m16 10 5-4v12l-5-4'/>"
             }

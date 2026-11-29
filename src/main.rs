@@ -1,4 +1,5 @@
 mod app;
+mod archive_window;
 mod duplicates_window;
 mod editor_quit;
 mod editor_window;
@@ -8,6 +9,9 @@ mod jobs;
 mod json_tools;
 mod native;
 mod recovery_window;
+mod screenshot_window;
+mod storage_window;
+mod terminal_window;
 mod tools_window;
 use gpui::{prelude::*, *};
 actions!(

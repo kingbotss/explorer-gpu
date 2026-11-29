@@ -6,9 +6,10 @@ use crate::{
 };
 use explorer::{
     fs::{self, Change, Entry, Listing, Sort},
-    interaction::RowClicks,
+    interaction::{RowClicks, TypeAhead},
     session::{self, Session},
     trash::{self, History as TrashHistory, Item as TrashItem},
+    views::{self, Column, Group, Presentation, View},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -64,7 +65,13 @@ impl Palette {
     }
 }
 struct Tab {
+    terminal: Option<Entity<crate::terminal_window::TerminalWindow>>,
+    terminal_subscription: Option<Subscription>,
+    screenshots: Option<Entity<crate::screenshot_window::ScreenshotTool>>,
+    archive: Option<Entity<crate::archive_window::ArchiveBrowser>>,
     duplicates: Option<Entity<crate::duplicates_window::Duplicates>>,
+    storage: Option<Entity<crate::storage_window::StorageAnalyzer>>,
+    git: Option<explorer::git::RepoStatus>,
     id: usize,
     path: PathBuf,
     history: Vec<PathBuf>,
@@ -86,7 +93,13 @@ struct Tab {
 impl Tab {
     fn new(id: usize, path: PathBuf) -> Self {
         Self {
+            terminal: None,
+            terminal_subscription: None,
+            screenshots: None,
+            archive: None,
             duplicates: None,
+            storage: None,
+            git: None,
             id,
             history: vec![path.clone()],
             path,
@@ -106,8 +119,16 @@ impl Tab {
             refreshed: Instant::now(),
         }
     }
+    fn is_tool(&self) -> bool {
+        self.terminal.is_some()
+            || self.duplicates.is_some()
+            || self.storage.is_some()
+            || self.archive.is_some()
+            || self.screenshots.is_some()
+    }
 }
 enum Message {
+    ApplicationOpened(std::io::Result<()>),
     FolderSize {
         generation: u64,
         path: PathBuf,
@@ -118,6 +139,11 @@ enum Message {
         tab: usize,
         revision: u64,
         result: std::io::Result<Listing>,
+    },
+    GitStatus {
+        tab: usize,
+        revision: u64,
+        status: Option<explorer::git::RepoStatus>,
     },
     Preview {
         path: PathBuf,
@@ -159,21 +185,51 @@ struct Conflict {
 }
 enum ExplorerEvent {
     Split,
+    TerminalsChanged,
+    CancelClose,
 }
 impl EventEmitter<ExplorerEvent> for Explorer {}
 #[derive(Clone)]
 enum Modal {
-    Create { parent: PathBuf, directory: bool },
+    Create {
+        parent: PathBuf,
+        directory: bool,
+    },
     Rename(PathBuf),
     Trash(Vec<PathBuf>),
-    DeleteTrash { items: Vec<TrashItem>, empty: bool },
+    DeleteTrash {
+        items: Vec<TrashItem>,
+        empty: bool,
+    },
     Properties(Vec<Entry>),
     Help,
     BatchRename(Vec<PathBuf>),
     SearchHelp,
+    CommandPalette,
+    Columns,
+    OpenWith {
+        paths: Vec<PathBuf>,
+        applications: Vec<native::Application>,
+    },
+}
+#[derive(Clone)]
+enum PaletteTarget {
+    Action(Action),
+    Navigate(PathBuf),
+    SwitchTab(usize),
+    OpenEntry(Entry),
+}
+#[derive(Clone)]
+struct PaletteItem {
+    title: String,
+    subtitle: String,
+    shortcut: &'static str,
+    glyph: &'static str,
+    target: PaletteTarget,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    Screenshots,
     RestoreTrash,
     RestoreTrashTo,
     DeleteForever,
@@ -201,14 +257,31 @@ pub enum Action {
     Extract,
     Open,
     OpenExternal,
+    OpenWith,
     EditText,
     QuickLook,
     Reveal,
     Terminal,
+    BuiltinTerminal,
     Pin,
     Hidden,
     Grid,
     List,
+    ExtraLargeIcons,
+    MediumIcons,
+    SmallIcons,
+    SimpleList,
+    Tiles,
+    Content,
+    Compact,
+    GroupMenu,
+    GroupNone,
+    GroupKind,
+    GroupExtension,
+    GroupModified,
+    GroupSize,
+    GroupDirection,
+    Columns,
     Preview,
     Dark,
     Properties,
@@ -224,6 +297,8 @@ pub enum Action {
     MoveOther,
     Compare,
     Duplicates,
+    StorageAnalyzer,
+    CommandPalette,
     BatchRename,
     SearchHelp,
     Queue,
@@ -236,6 +311,7 @@ enum MenuKind {
     New,
     Sort,
     View,
+    Group,
 }
 struct MenuState {
     position: Point<Pixels>,
@@ -268,6 +344,10 @@ pub struct Explorer {
     pane_mode: bool,
     other: Option<WeakEntity<Explorer>>,
     columns: [f32; 4],
+    presentation: Presentation,
+    display_rows: Vec<views::Row>,
+    grouped_scroll: ListState,
+    collapsed: HashSet<String>,
     resizing: Option<(usize, Pixels, f32)>,
     queue: VecDeque<Queued>,
     queue_visible: bool,
@@ -277,6 +357,7 @@ pub struct Explorer {
     batch_find: Entity<Input>,
     batch_replace: Entity<Input>,
     batch_start: Entity<Input>,
+    batch_scope: explorer::batch::MatchScope,
     folder_sizes: HashMap<PathBuf, SizeValue>,
     size_queue: VecDeque<PathBuf>,
     size_worker: Option<SizeWorker>,
@@ -293,8 +374,12 @@ pub struct Explorer {
     address: Entity<Input>,
     search: Entity<Input>,
     field: Entity<Input>,
+    palette_query: Entity<Input>,
+    palette_index: usize,
     editing_address: bool,
     scroll: UniformListScrollHandle,
+    files_horizontal_scroll: ScrollHandle,
+    type_ahead: TypeAhead,
     clicks: RowClicks,
     deferred_listing: Option<Message>,
     modal: Option<Modal>,
@@ -321,7 +406,8 @@ impl Explorer {
         let address = cx.new(|cx| Input::new("Go to a folder…", cx));
         let search = cx.new(|cx| Input::new("Search this folder", cx));
         let field = cx.new(|cx| Input::new("Name", cx));
-        let batch_pattern = cx.new(|cx| Input::new("{name} {n:03}{ext}", cx));
+        let palette_query = cx.new(|cx| Input::new("Type a command, folder, or file name…", cx));
+        let batch_pattern = cx.new(|cx| Input::new("{name}{ext}", cx));
         let batch_find = cx.new(|cx| Input::new("Find in name (literal)", cx));
         let batch_replace = cx.new(|cx| Input::new("Replace with", cx));
         let batch_start = cx.new(|cx| Input::new("First number", cx));
@@ -346,6 +432,10 @@ impl Explorer {
             pane_mode: false,
             other: None,
             columns: [260., 160., 110., 90.],
+            presentation: Presentation::default(),
+            display_rows: Vec::new(),
+            grouped_scroll: ListState::new(0, ListAlignment::Top, px(300.)),
+            collapsed: HashSet::new(),
             resizing: None,
             queue: VecDeque::new(),
             queue_visible: false,
@@ -355,6 +445,7 @@ impl Explorer {
             batch_find: batch_find.clone(),
             batch_replace: batch_replace.clone(),
             batch_start: batch_start.clone(),
+            batch_scope: explorer::batch::MatchScope::default(),
             folder_sizes: HashMap::new(),
             size_queue: VecDeque::new(),
             size_worker: None,
@@ -371,8 +462,12 @@ impl Explorer {
             address: address.clone(),
             search: search.clone(),
             field: field.clone(),
+            palette_query: palette_query.clone(),
+            palette_index: 0,
             editing_address: false,
             scroll: UniformListScrollHandle::new(),
+            files_horizontal_scroll: ScrollHandle::new(),
+            type_ahead: TypeAhead::default(),
             clicks: RowClicks::for_system(native::double_click_interval()),
             deferred_listing: None,
             modal: None,
@@ -445,6 +540,18 @@ impl Explorer {
                 _ => {}
             }),
         );
+        this.subscriptions.push(cx.subscribe_in(
+            &palette_query,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::Changed => {
+                    this.palette_index = 0;
+                    cx.notify();
+                }
+                InputEvent::Submit => this.execute_palette_item(window, cx),
+                InputEvent::Cancel => this.close_modal(window, cx),
+            },
+        ));
         this.focus.focus(window);
         for input in [&batch_pattern, &batch_find, &batch_replace, &batch_start] {
             this.subscriptions.push(cx.subscribe_in(
@@ -514,15 +621,26 @@ impl Explorer {
         if self.secondary {
             return;
         }
-        self.settings.tabs = self.tabs.iter().filter(|t| t.duplicates.is_none()).map(|t| t.path.clone()).collect();
-        self.settings.active = self.tabs[..self.active].iter().filter(|t| t.duplicates.is_none()).count().min(self.settings.tabs.len().saturating_sub(1));
+        self.settings.tabs = self
+            .tabs
+            .iter()
+            .filter(|t| !t.is_tool())
+            .map(|t| t.path.clone())
+            .collect();
+        self.settings.active = self.tabs[..self.active]
+            .iter()
+            .filter(|t| !t.is_tool())
+            .count()
+            .min(self.settings.tabs.len().saturating_sub(1));
         #[cfg(not(test))]
         if let Err(e) = self.settings.save(&Session::location()) {
             self.notice = Some((format!("Could not save preferences: {e}"), true));
         }
     }
     fn remember_layout(&mut self) -> bool {
-        if self.tab().duplicates.is_some() { return false; }
+        if self.tab().is_tool() {
+            return false;
+        }
         let layout = session::FolderLayout {
             path: self.tab().path.clone(),
             sort: match self.sort {
@@ -530,10 +648,15 @@ impl Explorer {
                 Sort::Modified => 1,
                 Sort::Kind => 2,
                 Sort::Size => 3,
+                Sort::Created => 4,
+                Sort::Extension => 5,
+                Sort::Permissions => 6,
+                Sort::Location => 7,
             },
             descending: self.descending,
             grid: self.settings.grid,
             columns: self.columns.map(|w| w as u16),
+            presentation: self.presentation.clone(),
         };
         if self.settings.layouts.iter().find(|l| l.path == layout.path) == Some(&layout) {
             return false;
@@ -546,6 +669,9 @@ impl Explorer {
         true
     }
     fn restore_layout(&mut self) {
+        self.collapsed.clear();
+        self.display_rows.clear();
+        self.grouped_scroll = ListState::new(0, ListAlignment::Top, px(300.));
         #[cfg(not(test))]
         {
             self.settings.layouts = Session::load(&Session::location()).layouts;
@@ -561,19 +687,34 @@ impl Explorer {
                 1 => Sort::Modified,
                 2 => Sort::Kind,
                 3 => Sort::Size,
+                4 => Sort::Created,
+                5 => Sort::Extension,
+                6 => Sort::Permissions,
+                7 => Sort::Location,
                 _ => Sort::Name,
             };
             self.descending = layout.descending;
             self.settings.grid = layout.grid;
             self.columns = layout.columns.map(|w| w as f32);
+            self.presentation = layout.presentation;
         } else {
             self.sort = Sort::Name;
             self.descending = false;
             self.columns = [260., 160., 110., 90.];
+            self.presentation = Presentation {
+                view: if self.settings.grid {
+                    View::LargeIcons
+                } else {
+                    View::Details
+                },
+                ..Default::default()
+            };
         }
     }
     fn load(&mut self, index: usize, recursive: bool, cx: &mut Context<Self>) {
-        if self.tabs[index].duplicates.is_some() { return; }
+        if self.tabs[index].is_tool() {
+            return;
+        }
         let hidden = self.settings.hidden;
         let tx = self.tx.clone();
         let watches = self.tabs.iter().filter(|tab| tab.watch.is_some()).count();
@@ -611,7 +752,8 @@ impl Explorer {
             tab.cancel.clone(),
         );
         std::thread::spawn(move || {
-            let result = if path == trash::home_root() {
+            let is_trash = path == trash::home_root();
+            let result = if is_trash {
                 trash::list(&cancel)
             } else if recursive {
                 explorer::search::Query::parse(&query)
@@ -625,6 +767,16 @@ impl Explorer {
                     revision,
                     result,
                 });
+            }
+            if !is_trash && !cancel.load(Ordering::Relaxed) {
+                let status = explorer::git::status(&path);
+                if !cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(Message::GitStatus {
+                        tab: id,
+                        revision,
+                        status,
+                    });
+                }
             }
         });
         self.last_refresh = Instant::now();
@@ -674,6 +826,40 @@ impl Explorer {
             .filter(|(_, e)| tab.recursive || query.as_ref().is_none_or(|q| q.metadata_matches(e)))
             .map(|(i, _)| i)
             .collect();
+        if self.presentation.group != Group::None {
+            let now = std::time::SystemTime::now();
+            let group = self.presentation.group;
+            let descending = self.presentation.group_descending;
+            let entries = &self.tabs[self.active].entries;
+            let cache = &self.folder_sizes;
+            self.visible.sort_by_cached_key(|&i| {
+                let e = &entries[i];
+                let bytes = if e.directory {
+                    match cache.get(&e.path) {
+                        Some(SizeValue::Ready(s)) => Some(s.bytes),
+                        _ => None,
+                    }
+                } else {
+                    Some(e.bytes)
+                };
+                group.key(e, bytes, now).0
+            });
+            if descending {
+                // Reverse group order while retaining the user's sort within each group.
+                let mut groups: Vec<Vec<usize>> = Vec::new();
+                let mut previous = None;
+                for &i in &self.visible {
+                    let key = group.key(&entries[i], self.entry_bytes(&entries[i]), now).0;
+                    if previous.as_ref() != Some(&key) {
+                        groups.push(Vec::new());
+                        previous = Some(key);
+                    }
+                    groups.last_mut().unwrap().push(i);
+                }
+                self.visible = groups.into_iter().rev().flatten().collect();
+            }
+        }
+        self.rebuild_rows();
         let existing: HashSet<_> = self
             .visible
             .iter()
@@ -703,6 +889,9 @@ impl Explorer {
         cx.notify();
     }
     fn navigate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.collapsed.clear();
+        self.type_ahead.clear();
+        self.files_horizontal_scroll = ScrollHandle::new();
         self.remember_layout();
         self.trace(&format!("navigate {:?}", path));
         self.cancel_sizes();
@@ -761,9 +950,11 @@ impl Explorer {
         if index >= self.tabs.len() {
             return;
         }
+        self.type_ahead.clear();
+        self.files_horizontal_scroll = ScrollHandle::new();
         self.clicks.clear();
         self.cancel_sizes();
-        if self.tab().duplicates.is_none() && self.tabs[index].duplicates.is_none() {
+        if !self.tab().is_tool() && !self.tabs[index].is_tool() {
             self.folder_sizes.clear();
         }
         self.preview_path = None;
@@ -776,8 +967,28 @@ impl Explorer {
         self.search.update(cx, |input, cx| input.set(query, cx));
         self.scroll = UniformListScrollHandle::new();
         self.rebuild(cx);
+        if let Some(terminal) = &self.tab().terminal {
+            terminal.read(cx).focus_handle().focus(window);
+            self.save();
+            return;
+        }
         if let Some(duplicates) = &self.tab().duplicates {
             duplicates.read(cx).focus_handle(cx).focus(window);
+            self.save();
+            return;
+        }
+        if let Some(storage) = &self.tab().storage {
+            storage.read(cx).focus_handle(cx).focus(window);
+            self.save();
+            return;
+        }
+        if let Some(archive) = &self.tab().archive {
+            archive.read(cx).focus_handle().focus(window);
+            self.save();
+            return;
+        }
+        if let Some(screenshots) = &self.tab().screenshots {
+            screenshots.read(cx).focus_handle().focus(window);
             self.save();
             return;
         }
@@ -806,9 +1017,196 @@ impl Explorer {
         let root = self.tab().path.clone();
         let mut tab = Tab::new(self.next_tab, root.clone());
         self.next_tab += 1;
-        tab.duplicates = Some(cx.new(|cx| crate::duplicates_window::Duplicates::new(root, window, cx)));
+        tab.duplicates =
+            Some(cx.new(|cx| crate::duplicates_window::Duplicates::new(root, window, cx)));
         self.tabs.push(tab);
         self.switch_tab(self.tabs.len() - 1, window, cx);
+    }
+    fn storage_tab(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() >= 64 {
+            self.notice = Some(("The maximum is 64 tabs.".into(), true));
+            cx.notify();
+            return;
+        }
+        let mut tab = Tab::new(self.next_tab, root.clone());
+        self.next_tab += 1;
+        let storage = cx.new(|cx| crate::storage_window::StorageAnalyzer::new(root, window, cx));
+        self.subscriptions.push(cx.subscribe_in(
+            &storage,
+            window,
+            |this, _, event: &crate::storage_window::StorageEvent, window, cx| match event {
+                crate::storage_window::StorageEvent::OpenFolder(path) => {
+                    this.new_tab(path.clone(), window, cx);
+                }
+            },
+        ));
+        tab.storage = Some(storage);
+        self.tabs.push(tab);
+        self.switch_tab(self.tabs.len() - 1, window, cx);
+    }
+    fn archive_tab(&mut self, source: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|t| t.archive.is_some() && t.path == source)
+        {
+            self.switch_tab(index, window, cx);
+            return;
+        }
+        if self.tabs.len() >= 64 {
+            self.notice = Some(("The maximum is 64 tabs.".into(), true));
+            return;
+        }
+        let mut tab = Tab::new(self.next_tab, source.clone());
+        self.next_tab += 1;
+        tab.archive =
+            Some(cx.new(|cx| crate::archive_window::ArchiveBrowser::new(source, window, cx)));
+        self.tabs.push(tab);
+        self.switch_tab(self.tabs.len() - 1, window, cx);
+    }
+    fn screenshots_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.tabs.iter().position(|t| t.screenshots.is_some()) {
+            self.switch_tab(index, window, cx);
+            return;
+        }
+        if self.tabs.len() >= 64 {
+            self.notice = Some(("The maximum is 64 tabs.".into(), true));
+            return;
+        }
+        let root = if self.tab().path.is_dir() {
+            self.tab().path.clone()
+        } else {
+            self.tab()
+                .path
+                .parent()
+                .filter(|p| p.is_dir())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(session::home)
+        };
+        let mut tab = Tab::new(self.next_tab, root);
+        self.next_tab += 1;
+        let screenshots = cx.new(|cx| crate::screenshot_window::ScreenshotTool::new(window, cx));
+        self.subscriptions.push(cx.subscribe_in(
+            &screenshots,
+            window,
+            |this, _, event: &crate::screenshot_window::ScreenshotEvent, window, cx| match event {
+                crate::screenshot_window::ScreenshotEvent::OpenFolder(path) => {
+                    this.new_tab(path.clone(), window, cx)
+                }
+            },
+        ));
+        tab.screenshots = Some(screenshots);
+        self.tabs.push(tab);
+        self.switch_tab(self.tabs.len() - 1, window, cx);
+    }
+    fn terminal_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() >= 64 {
+            self.notice = Some(("The maximum is 64 tabs.".into(), true));
+            cx.notify();
+            return;
+        }
+        match crate::terminal_window::create(&path, window, cx) {
+            Ok(terminal) => {
+                let id = self.next_tab;
+                self.next_tab += 1;
+                let mut tab = Tab::new(id, terminal.read(cx).directory().to_path_buf());
+                tab.terminal_subscription = Some(cx.subscribe_in(
+                    &terminal,
+                    window,
+                    move |this, _, event: &crate::terminal_window::TerminalEvent, window, cx| {
+                        use crate::terminal_window::TerminalEvent;
+                        match event {
+                            TerminalEvent::New(path) => this.terminal_tab(path.clone(), window, cx),
+                            TerminalEvent::Close => {
+                                this.remove_tab(id, window, cx);
+                                cx.emit(ExplorerEvent::TerminalsChanged);
+                            }
+                            TerminalEvent::Changed => cx.emit(ExplorerEvent::TerminalsChanged),
+                            TerminalEvent::Cancelled => cx.emit(ExplorerEvent::CancelClose),
+                        }
+                    },
+                ));
+                tab.terminal = Some(terminal);
+                self.tabs.push(tab);
+                self.switch_tab(self.tabs.len() - 1, window, cx);
+            }
+            Err(e) => self.result(Err(e), cx),
+        }
+    }
+    fn close_tab(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        if let Some(terminal) = self.tabs[index].terminal.clone() {
+            self.switch_tab(index, window, cx);
+            terminal.update(cx, |t, cx| {
+                t.request_close(crate::terminal_window::Pending::Close, cx)
+            });
+            return;
+        }
+        if self.tabs[index]
+            .archive
+            .as_ref()
+            .is_some_and(|t| t.read(cx).busy())
+            || self.tabs[index]
+                .screenshots
+                .as_ref()
+                .is_some_and(|t| t.read(cx).busy())
+        {
+            self.notice = Some((
+                "Finish or cancel the screenshot/archive operation before closing this tab.".into(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        if self.tabs.len() == 1 {
+            self.perform(Action::Quit, window, cx);
+        } else {
+            self.remove_tab(id, window, cx);
+        }
+    }
+    fn remove_tab(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        self.remember_layout();
+        self.tabs[index].cancel.store(true, Ordering::Relaxed);
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            let id = self.next_tab;
+            self.next_tab += 1;
+            self.tabs.push(Tab::new(id, session::home()));
+        }
+        if index < self.active {
+            self.active -= 1;
+        }
+        self.active = self.active.min(self.tabs.len() - 1);
+        // switch_tab saves the outgoing presentation; restore the survivor first.
+        self.restore_layout();
+        self.switch_tab(self.active, window, cx);
+        cx.notify();
+    }
+    fn review_terminal(
+        &mut self,
+        reason: crate::terminal_window::Pending,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let next = self.tabs.iter().enumerate().find_map(|(i, tab)| {
+            tab.terminal
+                .as_ref()
+                .filter(|t| t.read(cx).running())
+                .map(|t| (i, t.clone()))
+        });
+        if let Some((index, terminal)) = next {
+            self.switch_tab(index, window, cx);
+            terminal.update(cx, |t, cx| t.request_close(reason, cx));
+            cx.notify();
+            true
+        } else {
+            false
+        }
     }
     fn selected(&self) -> Vec<PathBuf> {
         self.visible
@@ -915,6 +1313,10 @@ impl Explorer {
         if self.modal.is_some() || self.menu.is_some() {
             return;
         }
+        if !self.type_ahead.prefix().is_empty() {
+            self.type_ahead.clear();
+            cx.notify();
+        }
         let Some(index) = self.row_index(tab, &entry.path) else {
             return;
         };
@@ -933,26 +1335,38 @@ impl Explorer {
         ));
         if activate {
             self.select(index, Modifiers::none(), cx);
-            self.open_entry(entry, cx);
+            self.open_entry(entry, window, cx);
             cx.stop_propagation();
         }
     }
-    fn open_entry(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+    fn open_entry(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         if self.in_trash() {
             self.result(native::quick_look(&[entry.path.clone()]), cx);
             return;
         }
         self.trace(&format!("open {:?}", entry.path));
+        let content_needle = explorer::search::Query::parse(&self.tab().query)
+            .ok()
+            .and_then(|q| q.content);
         match Entry::read_for_open(entry.path.clone()) {
             Ok(current) if current.navigable() => self.navigate(current.path, cx),
+            Ok(current) if explorer::archive::supports(&current.path) => {
+                self.archive_tab(current.path, window, cx)
+            }
             Ok(current) => {
-                let result = if explorer::editor::supports(&current.path) {
-                    crate::editor_window::open(&current.path, cx)
-                } else if let Some(kind) = explorer::media::kind(&current.path) {
-                    native::open_media(&current.path, kind)
-                } else {
-                    native::open(&current.path)
-                };
+                let result =
+                    if entry.content_match.is_some() || explorer::editor::supports(&current.path) {
+                        crate::editor_window::open_at(
+                            &current.path,
+                            entry.content_match,
+                            content_needle.as_deref(),
+                            cx,
+                        )
+                    } else if let Some(kind) = explorer::media::kind(&current.path) {
+                        native::open_media(&current.path, kind)
+                    } else {
+                        native::open(&current.path)
+                    };
                 self.result(result, cx);
             }
             Err(error) => self.result(
@@ -991,15 +1405,22 @@ impl Explorer {
         if paths.is_empty() {
             return;
         }
-        let affected = |folder: &Path| paths.iter().any(|path| folder.starts_with(path) || path.starts_with(folder));
-        let pending: Vec<_> = self.folder_sizes.iter()
+        let affected = |folder: &Path| {
+            paths
+                .iter()
+                .any(|path| folder.starts_with(path) || path.starts_with(folder))
+        };
+        let pending: Vec<_> = self
+            .folder_sizes
+            .iter()
             .filter(|(path, value)| matches!(value, SizeValue::Calculating) && !affected(path))
-            .map(|(path, _)| path.clone()).collect();
+            .map(|(path, _)| path.clone())
+            .collect();
         // Reject late results, then resume unaffected calculations with the new generation.
         self.cancel_sizes();
         self.folder_sizes.retain(|path, _| !affected(path));
         self.request_sizes(pending, false);
-        self.size_sort_dirty = self.sort == Sort::Size;
+        self.size_sort_dirty = self.sort == Sort::Size || self.presentation.group == Group::Size;
     }
     fn start_size_worker(&mut self) {
         if self.size_worker.is_some() {
@@ -1109,6 +1530,9 @@ impl Explorer {
         }
     }
     fn poll(&mut self, cx: &mut Context<Self>) {
+        if self.type_ahead.expire(Instant::now()) {
+            cx.notify();
+        }
         let interacting = self.clicks.is_interacting(Instant::now());
         let mut messages = Vec::new();
         if !interacting {
@@ -1137,7 +1561,8 @@ impl Explorer {
                                 Err(error) => SizeValue::Failed(error.to_string()),
                             },
                         );
-                        self.size_sort_dirty = self.sort == Sort::Size;
+                        self.size_sort_dirty =
+                            self.sort == Sort::Size || self.presentation.group == Group::Size;
                         self.start_size_worker();
                         cx.notify();
                     }
@@ -1196,6 +1621,7 @@ impl Explorer {
                         }
                     }
                 }
+                Message::ApplicationOpened(result) => self.result(result, cx),
                 Message::Preview { path, body } => {
                     if self.preview_path.as_ref() == Some(&path) {
                         self.preview_body = body;
@@ -1205,6 +1631,22 @@ impl Explorer {
                 Message::Tree { path, children } => {
                     self.tree.insert(path, children);
                     cx.notify();
+                }
+                Message::GitStatus {
+                    tab,
+                    revision,
+                    status,
+                } => {
+                    if let Some(index) = self
+                        .tabs
+                        .iter()
+                        .position(|t| t.id == tab && t.revision == revision)
+                    {
+                        self.tabs[index].git = status;
+                        if index == self.active {
+                            cx.notify();
+                        }
+                    }
                 }
             }
         }
@@ -1239,18 +1681,25 @@ impl Explorer {
                     }
                     self.conflict = None;
                     let running = self.running.take();
-                    let cut_version = running.as_ref().and_then(|running| running.cut_clipboard_version);
+                    let cut_version = running
+                        .as_ref()
+                        .and_then(|running| running.cut_clipboard_version);
                     if let (Some(version), Some(pending)) = (cut_version, remaining_cut) {
                         self.finish_cut(version, native::clipboard_version(), pending);
                     }
-                    let mut size_paths = running.map(|running| running.size_paths).unwrap_or_default();
+                    let mut size_paths = running
+                        .map(|running| running.size_paths)
+                        .unwrap_or_default();
                     for change in &changes {
                         size_paths.push(change.current.clone());
                         size_paths.extend(change.original.clone());
                     }
                     self.invalidate_sizes(&size_paths);
                     if let Some(peer) = self.other.as_ref().and_then(|peer| peer.upgrade()) {
-                        peer.update(cx, |peer, cx| { peer.invalidate_sizes(&size_paths); cx.notify(); });
+                        peer.update(cx, |peer, cx| {
+                            peer.invalidate_sizes(&size_paths);
+                            cx.notify();
+                        });
                     }
                     if let Some(records) = remaining_undo {
                         if !records.is_empty() {
@@ -1302,7 +1751,8 @@ impl Explorer {
                 .iter()
                 .enumerate()
                 .filter(|(_, tab)| {
-                    tab.duplicates.is_none() && !tab.loading
+                    !tab.is_tool()
+                        && !tab.loading
                         && !tab.recursive
                         && (tab.watch_dirty && tab.refreshed.elapsed() > Duration::from_millis(250)
                             || tab.refreshed.elapsed() > Duration::from_secs(4))
@@ -1373,6 +1823,7 @@ impl Explorer {
                 pattern: self.batch_pattern.read(cx).value().to_owned(),
                 find: self.batch_find.read(cx).value().to_owned(),
                 replacement: self.batch_replace.read(cx).value().to_owned(),
+                scope: self.batch_scope,
                 start: self.batch_start.read(cx).value().parse().map_err(|_| {
                     std::io::Error::other("First number must be a nonnegative integer.")
                 })?,
@@ -1385,6 +1836,15 @@ impl Explorer {
             self.notice = Some((e.to_string(), true));
             cx.notify();
         }
+    }
+    fn launch_with(&self, application: PathBuf, paths: Vec<PathBuf>) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Message::ApplicationOpened(native::open_with(
+                &application,
+                &paths,
+            )));
+        });
     }
     fn finish_cut(&mut self, started_version: i64, system_version: i64, pending: Vec<PathBuf>) {
         if self.clipboard_version != started_version || !self.cut {
@@ -1407,7 +1867,17 @@ impl Explorer {
         self.menu = None;
         self.modal_error = None;
         let needs_input = matches!(modal, Modal::Create { .. } | Modal::Rename(_));
+        let is_palette = matches!(modal, Modal::CommandPalette);
         self.modal = Some(modal);
+        if is_palette {
+            self.palette_index = 0;
+            self.palette_query.update(cx, |input, cx| {
+                input.set("", cx);
+                input.activate(window, cx);
+            });
+            cx.notify();
+            return;
+        }
         if !needs_input {
             self.focus.focus(window);
         }
@@ -1532,15 +2002,378 @@ impl Explorer {
             .map(|entry| TrashItem::read(&entry.path, &roots, &history))
             .collect()
     }
+    fn palette_items(&self, cx: &App) -> Vec<PaletteItem> {
+        let query = self.palette_query.read(cx).value().trim().to_lowercase();
+        let command_only = query.starts_with('>');
+        let needle = query.trim_start_matches('>').trim();
+        let mut items = Vec::new();
+        let commands: &[(&str, &str, &'static str, &'static str, Action)] = &[
+            (
+                "Screenshots…",
+                "Capture an area, a window, or the main screen into a dedicated folder",
+                "⌥⌘S",
+                "camera",
+                Action::Screenshots,
+            ),
+            (
+                "Find large folders (Storage Analyzer)…",
+                "Scan subfolders up to 10 levels deep by size",
+                "",
+                "drive",
+                Action::StorageAnalyzer,
+            ),
+            (
+                "Find duplicates…",
+                "Find duplicate files and folders by name or SHA-256",
+                "",
+                "search",
+                Action::Duplicates,
+            ),
+            (
+                "Compare folders…",
+                "Compare two folders byte-for-byte",
+                "",
+                "folder",
+                Action::Compare,
+            ),
+            (
+                "Toggle dual panes",
+                "Split or unsplit the Explorer workspace",
+                "",
+                "preview",
+                Action::Split,
+            ),
+            (
+                "Calculate all folder sizes",
+                "Measure recursive sizes for folders in this listing",
+                "",
+                "drive",
+                Action::FolderSizes,
+            ),
+            (
+                "Batch rename selected…",
+                "Pattern rename with preview and undo",
+                "",
+                "rename",
+                Action::BatchRename,
+            ),
+            (
+                "New folder",
+                "Create a folder in the current directory",
+                "⇧⌘N",
+                "folder",
+                Action::NewFolder,
+            ),
+            (
+                "New text file",
+                "Create an empty file in the current directory",
+                "",
+                "file",
+                Action::NewFile,
+            ),
+            (
+                "New tab",
+                "Open a new folder tab",
+                "⌘T",
+                "plus",
+                Action::NewTab,
+            ),
+            (
+                "Toggle hidden files",
+                "Show or hide dotfiles and hidden items",
+                "⇧⌘.",
+                "eye",
+                Action::Hidden,
+            ),
+            (
+                "Toggle preview pane",
+                "Show or hide the Details & Preview sidebar",
+                "⇧⌘P",
+                "preview",
+                Action::Preview,
+            ),
+            (
+                "Details view",
+                "Switch to multi-column table view",
+                "⌘1",
+                "list",
+                Action::List,
+            ),
+            (
+                "Large icons view",
+                "Switch to four-column grid view",
+                "⌘2",
+                "grid",
+                Action::Grid,
+            ),
+            (
+                "Toggle dark / light theme",
+                "Switch appearance theme",
+                "",
+                "sun",
+                Action::Dark,
+            ),
+            (
+                "Open in Terminal",
+                "Open Terminal at the selected or current folder",
+                "",
+                "terminal",
+                Action::Terminal,
+            ),
+            (
+                "Open built-in terminal tab",
+                "Start an independent shell in the selected or current folder",
+                "",
+                "terminal",
+                Action::BuiltinTerminal,
+            ),
+            (
+                "Show in Finder",
+                "Reveal in macOS Finder",
+                "",
+                "folder",
+                Action::Reveal,
+            ),
+            (
+                "Transfer queue",
+                "Show or hide queued file operations",
+                "",
+                "copy",
+                Action::Queue,
+            ),
+            (
+                "Search filters help…",
+                "Syntax guide for name:, content:, ext:, min:, max:, after:, before:",
+                "",
+                "help",
+                Action::SearchHelp,
+            ),
+            (
+                "Refresh folder",
+                "Reload current listing",
+                "⌘R",
+                "refresh",
+                Action::Refresh,
+            ),
+            (
+                "Go Home",
+                "Navigate to your Home folder",
+                "⇧⌘H",
+                "home",
+                Action::Home,
+            ),
+            ("Go Up", "Navigate to parent folder", "⌘↑", "up", Action::Up),
+        ];
+        for (title, subtitle, shortcut, glyph, action) in commands {
+            items.push(PaletteItem {
+                title: (*title).into(),
+                subtitle: (*subtitle).into(),
+                shortcut,
+                glyph,
+                target: PaletteTarget::Action(*action),
+            });
+        }
+        for (view, action) in [
+            (View::ExtraLargeIcons, Action::ExtraLargeIcons),
+            (View::MediumIcons, Action::MediumIcons),
+            (View::SmallIcons, Action::SmallIcons),
+            (View::List, Action::SimpleList),
+            (View::Tiles, Action::Tiles),
+            (View::Content, Action::Content),
+            (View::Compact, Action::Compact),
+        ] {
+            items.push(PaletteItem {
+                title: format!("{} view", view.label()),
+                subtitle: "Change this folder's layout".into(),
+                shortcut: "",
+                glyph: "grid",
+                target: PaletteTarget::Action(action),
+            });
+        }
+        for (title, action) in [
+            ("Group by type", Action::GroupKind),
+            ("Group by extension", Action::GroupExtension),
+            ("Group by date modified", Action::GroupModified),
+            ("Group by size", Action::GroupSize),
+            ("Remove grouping", Action::GroupNone),
+            ("Choose columns…", Action::Columns),
+            ("Open With…", Action::OpenWith),
+        ] {
+            items.push(PaletteItem {
+                title: title.into(),
+                subtitle: "Folder views and file actions".into(),
+                shortcut: "",
+                glyph: "list",
+                target: PaletteTarget::Action(action),
+            });
+        }
+        if !command_only {
+            for (idx, tab) in self.tabs.iter().enumerate() {
+                if idx == self.active {
+                    continue;
+                }
+                let name = if tab.terminal.is_some() {
+                    format!("Terminal · {}", display_name(&tab.path))
+                } else if tab.duplicates.is_some() {
+                    "Find duplicates".into()
+                } else if tab.storage.is_some() {
+                    "Large folders".into()
+                } else if tab.screenshots.is_some() {
+                    "Screenshots".into()
+                } else {
+                    display_name(&tab.path)
+                };
+                items.push(PaletteItem {
+                    title: format!("Switch to tab: {name}"),
+                    subtitle: tab.path.to_string_lossy().into_owned(),
+                    shortcut: "Tab",
+                    glyph: "folder",
+                    target: PaletteTarget::SwitchTab(idx),
+                });
+            }
+            for fav in &self.settings.favorites {
+                items.push(PaletteItem {
+                    title: format!("Pinned: {}", display_name(fav)),
+                    subtitle: fav.to_string_lossy().into_owned(),
+                    shortcut: "Pin",
+                    glyph: "pin",
+                    target: PaletteTarget::Navigate(fav.clone()),
+                });
+            }
+            let home = session::home();
+            for (label, glyph, path) in [
+                ("Home", "home", home.clone()),
+                ("Desktop", "desktop", home.join("Desktop")),
+                ("Downloads", "download", home.join("Downloads")),
+                ("Documents", "file", home.join("Documents")),
+                ("Applications", "grid", PathBuf::from("/Applications")),
+                ("Trash", "trash", trash::home_root()),
+            ] {
+                items.push(PaletteItem {
+                    title: format!("Go to {label}"),
+                    subtitle: path.to_string_lossy().into_owned(),
+                    shortcut: "Go",
+                    glyph,
+                    target: PaletteTarget::Navigate(path),
+                });
+            }
+            if !self.tab().is_tool() {
+                for entry in self.tab().entries.iter().take(250) {
+                    items.push(PaletteItem {
+                        title: entry.name.clone(),
+                        subtitle: if entry.navigable() {
+                            format!("Folder in {}", display_name(&self.tab().path))
+                        } else {
+                            format!("{} · {}", entry.kind, fs::human_size(entry.bytes))
+                        },
+                        shortcut: if entry.navigable() { "Browse" } else { "Open" },
+                        glyph: entry.icon(),
+                        target: if entry.navigable() {
+                            PaletteTarget::Navigate(entry.path.clone())
+                        } else {
+                            PaletteTarget::OpenEntry(entry.clone())
+                        },
+                    });
+                }
+            }
+        }
+        if needle.is_empty() {
+            items.truncate(40);
+            return items;
+        }
+        let mut scored: Vec<(i32, usize, PaletteItem)> = items
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                let title_lower = item.title.to_lowercase();
+                let sub_lower = item.subtitle.to_lowercase();
+                let score = if title_lower == needle {
+                    1000
+                } else if title_lower.starts_with(needle) {
+                    800
+                } else if let Some(pos) = title_lower.find(needle) {
+                    600 - (pos as i32).min(200)
+                } else if sub_lower.contains(needle) {
+                    350
+                } else if fuzzy_subsequence(&title_lower, needle) {
+                    200
+                } else {
+                    return None;
+                };
+                Some((score, idx, item))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored
+            .into_iter()
+            .take(40)
+            .map(|(_, _, item)| item)
+            .collect()
+    }
+    fn execute_palette_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.palette_items(cx);
+        let Some(item) = items.get(self.palette_index).cloned() else {
+            self.close_modal(window, cx);
+            return;
+        };
+        self.close_modal(window, cx);
+        self.run_palette_target(item.target, window, cx);
+    }
+    fn run_palette_target(
+        &mut self,
+        target: PaletteTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            PaletteTarget::Action(action) => self.perform(action, window, cx),
+            PaletteTarget::Navigate(path) => {
+                if self.tab().is_tool() {
+                    self.new_tab(path, window, cx);
+                } else {
+                    self.navigate(path, cx);
+                }
+            }
+            PaletteTarget::SwitchTab(index) => self.switch_tab(index, window, cx),
+            PaletteTarget::OpenEntry(entry) => {
+                if let Some(index) = self.row_index(self.tab().id, &entry.path) {
+                    self.select(index, Modifiers::none(), cx);
+                }
+                self.open_entry(&entry, window, cx);
+            }
+        }
+    }
     pub fn perform(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tab().duplicates.is_some() && !matches!(action, Action::NewTab | Action::CloseTab | Action::Quit | Action::Dark | Action::Help | Action::Split | Action::Queue) {
+        if self.tab().is_tool()
+            && !matches!(
+                action,
+                Action::NewTab
+                    | Action::CloseTab
+                    | Action::Quit
+                    | Action::Dark
+                    | Action::Help
+                    | Action::Split
+                    | Action::Queue
+                    | Action::CommandPalette
+                    | Action::Duplicates
+                    | Action::StorageAnalyzer
+                    | Action::Screenshots
+                    | Action::BuiltinTerminal
+            )
+        {
             return;
         }
         let background_menu = self
             .menu
             .as_ref()
             .is_some_and(|menu| menu.kind == MenuKind::Background);
-        let terminal_path = (action == Action::Terminal).then(|| self.terminal_path());
+        let terminal_path = matches!(action, Action::Terminal | Action::BuiltinTerminal)
+            .then(|| self.terminal_path());
+        let menu_position = self
+            .menu
+            .as_ref()
+            .map(|menu| menu.position)
+            .unwrap_or(point(px(400.), px(180.)));
         let all_sizes = self
             .menu
             .as_ref()
@@ -1588,7 +2421,20 @@ impl Explorer {
         }
         let paths = self.selected();
         match action {
+            Action::Screenshots => self.screenshots_tab(window, cx),
             Action::Duplicates => self.duplicate_tab(window, cx),
+            Action::StorageAnalyzer => {
+                let selected = self.selected_entries();
+                let root = if selected.len() == 1 && selected[0].navigable() {
+                    selected[0].path.clone()
+                } else {
+                    self.tab().path.clone()
+                };
+                self.storage_tab(root, window, cx);
+            }
+            Action::CommandPalette => {
+                self.show_modal(Modal::CommandPalette, "", window, cx);
+            }
             Action::Split => cx.emit(ExplorerEvent::Split),
             Action::CopyOther | Action::MoveOther => {
                 if let Some(peer) = self.other.as_ref().and_then(|p| p.upgrade()) {
@@ -1643,7 +2489,10 @@ impl Explorer {
             Action::BatchRename => {
                 if !paths.is_empty() {
                     self.batch_pattern
-                        .update(cx, |input, cx| input.set("{name} {n:03}{ext}", cx));
+                        .update(cx, |input, cx| input.set("{name}{ext}", cx));
+                    self.batch_find.update(cx, |input, cx| input.set("", cx));
+                    self.batch_replace.update(cx, |input, cx| input.set("", cx));
+                    self.batch_scope = explorer::batch::MatchScope::default();
                     self.batch_start.update(cx, |input, cx| input.set("1", cx));
                     self.show_modal(Modal::BatchRename(paths), "", window, cx);
                     self.batch_pattern
@@ -1785,17 +2634,23 @@ impl Explorer {
                 self.preview_path = None;
                 self.load(self.active, self.tab().recursive, cx);
             }
-            Action::NewTab => self.new_tab(self.tab().path.clone(), window, cx),
-            Action::CloseTab => {
-                if self.tabs.len() > 1 {
-                    self.tabs[self.active].cancel.store(true, Ordering::Relaxed);
-                    self.tabs.remove(self.active);
-                    self.active = self.active.min(self.tabs.len() - 1);
-                    self.switch_tab(self.active, window, cx);
-                } else {
-                    self.perform(Action::Quit, window, cx);
+            Action::NewTab => {
+                if self.tab().terminal.is_some() {
+                    self.terminal_tab(self.tab().path.clone(), window, cx);
+                    return;
                 }
+                let path = if self.tab().archive.is_some() {
+                    self.tab()
+                        .path
+                        .parent()
+                        .unwrap_or(Path::new("/"))
+                        .to_path_buf()
+                } else {
+                    self.tab().path.clone()
+                };
+                self.new_tab(path, window, cx);
             }
+            Action::CloseTab => self.close_tab(self.tab().id, window, cx),
             Action::NewFolder | Action::NewFile => self.show_modal(
                 Modal::Create {
                     parent: self.tab().path.clone(),
@@ -1940,10 +2795,10 @@ impl Explorer {
             Action::Open => {
                 let entries = self.selected_entries();
                 if entries.len() == 1 {
-                    self.open_entry(&entries[0], cx);
+                    self.open_entry(&entries[0], window, cx);
                 } else {
                     for entry in entries.into_iter().filter(|entry| !entry.directory) {
-                        self.open_entry(&entry, cx);
+                        self.open_entry(&entry, window, cx);
                     }
                 }
             }
@@ -1975,6 +2830,9 @@ impl Explorer {
                     let _ = tx.send(Message::TerminalOpened(result));
                 });
             }
+            Action::BuiltinTerminal => {
+                self.terminal_tab(terminal_path.unwrap(), window, cx);
+            }
             Action::Pin => {
                 let p = if paths.len() == 1 && paths[0].is_dir() {
                     paths[0].clone()
@@ -1994,9 +2852,86 @@ impl Explorer {
                 self.load(self.active, self.tab().recursive, cx);
                 self.save();
             }
-            Action::Grid | Action::List => {
-                self.settings.grid = action == Action::Grid;
+            Action::Grid
+            | Action::List
+            | Action::ExtraLargeIcons
+            | Action::MediumIcons
+            | Action::SmallIcons
+            | Action::SimpleList
+            | Action::Tiles
+            | Action::Content
+            | Action::Compact => {
+                self.presentation.view = match action {
+                    Action::Grid => View::LargeIcons,
+                    Action::ExtraLargeIcons => View::ExtraLargeIcons,
+                    Action::MediumIcons => View::MediumIcons,
+                    Action::SmallIcons => View::SmallIcons,
+                    Action::SimpleList => View::List,
+                    Action::Tiles => View::Tiles,
+                    Action::Content => View::Content,
+                    Action::Compact => View::Compact,
+                    _ => View::Details,
+                };
+                self.settings.grid = !self.presentation.view.details();
+                self.scroll = UniformListScrollHandle::new();
+                self.display_rows.clear();
+                self.grouped_scroll = ListState::new(0, ListAlignment::Top, px(300.));
+                self.rebuild_rows();
                 self.save();
+            }
+            Action::GroupMenu => {
+                self.menu = Some(MenuState {
+                    position: menu_position,
+                    kind: MenuKind::Group,
+                });
+            }
+            Action::GroupNone
+            | Action::GroupKind
+            | Action::GroupExtension
+            | Action::GroupModified
+            | Action::GroupSize
+            | Action::GroupDirection => {
+                if action == Action::GroupDirection {
+                    self.presentation.group_descending = !self.presentation.group_descending;
+                } else {
+                    self.presentation.group = match action {
+                        Action::GroupKind => Group::Kind,
+                        Action::GroupExtension => Group::Extension,
+                        Action::GroupModified => Group::Modified,
+                        Action::GroupSize => Group::Size,
+                        _ => Group::None,
+                    };
+                }
+                self.collapsed.clear();
+                if self.presentation.group == Group::Size {
+                    self.request_sizes(
+                        self.visible
+                            .iter()
+                            .map(|&i| &self.tab().entries[i])
+                            .filter(|e| e.directory)
+                            .map(|e| e.path.clone())
+                            .collect(),
+                        false,
+                    );
+                }
+                self.rebuild(cx);
+            }
+            Action::Columns => self.show_modal(Modal::Columns, "", window, cx),
+            Action::OpenWith => {
+                if let Some(path) = paths.first() {
+                    match native::applications_for(path) {
+                        Ok(applications) => self.show_modal(
+                            Modal::OpenWith {
+                                paths,
+                                applications,
+                            },
+                            "",
+                            window,
+                            cx,
+                        ),
+                        Err(error) => self.result(Err(error), cx),
+                    }
+                }
             }
             Action::Preview => {
                 self.settings.preview = !self.settings.preview;
@@ -2035,6 +2970,25 @@ impl Explorer {
         let k = &e.keystroke;
         let m = k.modifiers;
         if self.modal.is_some() {
+            if matches!(self.modal, Some(Modal::CommandPalette)) {
+                match k.key.as_str() {
+                    "escape" => self.close_modal(window, cx),
+                    "enter" => self.execute_palette_item(window, cx),
+                    "up" => {
+                        self.palette_index = self.palette_index.saturating_sub(1);
+                        cx.notify();
+                    }
+                    "down" => {
+                        let len = self.palette_items(cx).len();
+                        if len > 0 {
+                            self.palette_index = (self.palette_index + 1).min(len - 1);
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if k.key == "escape" {
                 self.close_modal(window, cx);
             } else if k.key == "enter" {
@@ -2042,18 +2996,67 @@ impl Explorer {
             }
             return;
         }
-        if self.tab().duplicates.is_some() && !(m.platform && matches!(k.key.as_str(), "q" | "w" | "t")) {
+        if self.tab().is_tool()
+            && !(m.platform
+                && (matches!(k.key.as_str(), "q" | "w" | "t" | "k" | "p")
+                    || (m.alt && k.key == "s")))
+        {
             return;
         }
         let typing = self.address.read(cx).focus.is_focused(window)
             || self.search.read(cx).focus.is_focused(window);
         if typing
-            && !(m.platform && matches!(k.key.as_str(), "q" | "t" | "w" | "f" | "l" | "g" | "r"))
+            && !(m.platform
+                && matches!(
+                    k.key.as_str(),
+                    "q" | "t" | "w" | "f" | "l" | "g" | "r" | "k" | "p"
+                ))
         {
             return;
         }
+        if !typing && self.menu.is_none() && !m.platform && !m.control && !m.alt {
+            let text = k.key_char.as_deref().unwrap_or(&k.key);
+            if text.chars().count() == 1
+                && text.chars().all(|c| !c.is_control() && !c.is_whitespace())
+            {
+                let current = self
+                    .tab()
+                    .cursor
+                    .as_ref()
+                    .and_then(|path| self.row_index(self.tab().id, path));
+                let names: Vec<_> = self
+                    .visible
+                    .iter()
+                    .map(|&index| self.tabs[self.active].entries[index].name.as_str())
+                    .collect();
+                if let Some(index) = self
+                    .type_ahead
+                    .search(text, &names, current, Instant::now())
+                {
+                    self.select(index, Modifiers::none(), cx);
+                    self.reveal_index(index);
+                }
+                self.clicks.clear();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if k.key == "escape" && !self.type_ahead.prefix().is_empty() {
+                self.type_ahead.clear();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+        if !self.type_ahead.prefix().is_empty() {
+            self.type_ahead.clear();
+            cx.notify();
+        }
         let action = if m.platform {
             match k.key.as_str() {
+                "s" if m.alt => Some(Action::Screenshots),
+                "k" => Some(Action::CommandPalette),
+                "p" if !m.shift => Some(Action::CommandPalette),
                 "q" => Some(Action::Quit),
                 "t" => Some(Action::NewTab),
                 "h" if m.shift => Some(Action::Home),
@@ -2136,8 +3139,8 @@ impl Explorer {
                 }
                 "up" | "down" | "left" | "right" => {
                     if !self.visible.is_empty() {
-                        let step = if self.settings.grid && (k.key == "up" || k.key == "down") {
-                            4
+                        let step = if !self.view().details() && (k.key == "up" || k.key == "down") {
+                            self.view().columns()
                         } else {
                             1
                         };
@@ -2155,10 +3158,7 @@ impl Explorer {
                             (index + step).min(self.visible.len() - 1)
                         };
                         self.select(next, m, cx);
-                        self.scroll.scroll_to_item(
-                            if self.settings.grid { next / 4 } else { next },
-                            ScrollStrategy::Center,
-                        );
+                        self.reveal_index(next);
                     }
                     None
                 }
@@ -2281,7 +3281,17 @@ impl Explorer {
                     .gap_1()
                     .children(self.tabs.iter().enumerate().map(|(i, t)| {
                         let active = i == self.active;
-                        let name = if t.duplicates.is_some() { "Find duplicates".into() } else { display_name(&t.path) };
+                        let name = if t.terminal.is_some() {
+                            format!("Terminal · {}", display_name(&t.path))
+                        } else if t.duplicates.is_some() {
+                            "Find duplicates".into()
+                        } else if t.storage.is_some() {
+                            "Large folders".into()
+                        } else if t.screenshots.is_some() {
+                            "Screenshots".into()
+                        } else {
+                            display_name(&t.path)
+                        };
                         let id = t.id;
                         div()
                             .id(("tab", id))
@@ -2325,23 +3335,7 @@ impl Explorer {
                                     .hover(move |s| s.bg(rgb(p.hover)))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
-                                        if let Some(index) =
-                                            this.tabs.iter().position(|t| t.id == id)
-                                        {
-                                            if this.tabs.len() == 1 {
-                                                this.perform(Action::Quit, window, cx);
-                                            } else {
-                                                this.tabs[index]
-                                                    .cancel
-                                                    .store(true, Ordering::Relaxed);
-                                                this.tabs.remove(index);
-                                                if index < this.active {
-                                                    this.active -= 1;
-                                                }
-                                                this.active = this.active.min(this.tabs.len() - 1);
-                                                this.switch_tab(this.active, window, cx);
-                                            }
-                                        }
+                                        this.close_tab(id, window, cx);
                                     }))
                                     .child(icon("close", p.muted, 12.)),
                             )
@@ -2444,6 +3438,40 @@ impl Explorer {
                         )
                     }),
             )
+            .when_some(self.tab().git.clone(), |d, git| {
+                d.child(
+                    div()
+                        .id("git-branch-badge")
+                        .debug_selector(|| "git-branch-badge".into())
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .h(px(30.))
+                        .px_2p5()
+                        .rounded_md()
+                        .bg(rgb(p.surface))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .text_size(px(11.))
+                        .child(icon("code", p.accent, 13.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(git.branch.clone()),
+                        )
+                        .when(git.dirty_count > 0, |d| {
+                            d.child(
+                                div()
+                                    .px_1p5()
+                                    .rounded_sm()
+                                    .bg(rgb(p.selected))
+                                    .text_color(rgb(0xe2a03f))
+                                    .text_size(px(10.))
+                                    .child(format!("{} Δ", git.dirty_count)),
+                            )
+                        }),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -2839,12 +3867,115 @@ impl Explorer {
                 cx,
             ))
     }
+    fn view(&self) -> View {
+        // Keep compatibility with old session files and the original shortcuts.
+        if self.settings.grid == !self.presentation.view.details() {
+            self.presentation.view
+        } else if self.settings.grid {
+            View::LargeIcons
+        } else {
+            View::Details
+        }
+    }
+    fn rebuild_rows(&mut self) {
+        let now = std::time::SystemTime::now();
+        let keys: Vec<_> = self
+            .visible
+            .iter()
+            .map(|&i| {
+                let e = &self.tab().entries[i];
+                self.presentation.group.key(e, self.entry_bytes(e), now)
+            })
+            .collect();
+        let rows = views::rows(
+            &keys,
+            self.view().columns(),
+            &self.collapsed,
+            self.presentation.group != Group::None,
+        );
+        if rows != self.display_rows {
+            let top = self.grouped_scroll.logical_scroll_top();
+            self.display_rows = rows;
+            self.grouped_scroll.reset(self.display_rows.len());
+            if !self.display_rows.is_empty() {
+                self.grouped_scroll.scroll_to(ListOffset {
+                    item_ix: top.item_ix.min(self.display_rows.len() - 1),
+                    ..top
+                });
+            }
+        }
+    }
+    fn reveal_index(&mut self, index: usize) {
+        if self.presentation.group != Group::None {
+            // A keyboard jump also reveals a collapsed group.
+            let e = &self.tab().entries[self.visible[index]];
+            let key = self
+                .presentation
+                .group
+                .key(e, self.entry_bytes(e), std::time::SystemTime::now())
+                .0;
+            if self.collapsed.remove(&key) {
+                self.rebuild_rows();
+            }
+            if let Some(row) = self
+                .display_rows
+                .iter()
+                .position(|r| matches!(r,views::Row::Items(range) if range.contains(&index)))
+            {
+                if self.grouped_scroll.bounds_for_item(row).is_none() {
+                    // GPUI's variable-height list has no height estimate for rows
+                    // it has never measured. Jump by index before asking it to reveal.
+                    self.grouped_scroll.scroll_to(ListOffset {
+                        item_ix: row,
+                        offset_in_item: px(0.),
+                    });
+                } else {
+                    self.grouped_scroll.scroll_to_reveal_item(row);
+                }
+            }
+        } else {
+            self.scroll
+                .scroll_to_item(index / self.view().columns(), ScrollStrategy::Center);
+        }
+    }
+    fn column_width(&self, column: Column) -> f32 {
+        let i = column as usize;
+        if i < 4 {
+            self.columns[i]
+        } else {
+            self.presentation.widths[i - 4] as f32
+        }
+    }
+    fn details_width(&self) -> f32 {
+        self.presentation
+            .order
+            .iter()
+            .map(|&c| self.column_width(c) + 16.)
+            .sum::<f32>()
+            + 64.
+    }
+    fn column_sort(column: Column) -> Sort {
+        match column {
+            Column::Name => Sort::Name,
+            Column::Modified => Sort::Modified,
+            Column::Kind => Sort::Kind,
+            Column::Size => Sort::Size,
+            Column::Created => Sort::Created,
+            Column::Extension => Sort::Extension,
+            Column::Permissions => Sort::Permissions,
+            Column::Location => Sort::Location,
+        }
+    }
     fn column_header(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
-        let column = |label: &'static str, sort: Sort, index: usize| {
+        let column = |column: Column| {
+            let label = column.label();
+            let sort = Self::column_sort(column);
+            let index = column as usize;
             div()
                 .relative()
                 .id(label)
+                .debug_selector(move || format!("column-header-{}", column as usize))
                 .flex()
                 .items_center()
                 .gap_2()
@@ -2853,7 +3984,7 @@ impl Explorer {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(p.muted))
                 .cursor_pointer()
-                .w(px(self.columns[index]))
+                .w(px(self.column_width(column)))
                 .flex_shrink_0()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.sort == sort {
@@ -2889,7 +4020,8 @@ impl Explorer {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                                this.resizing = Some((index, e.position.x, this.columns[index]));
+                                this.resizing =
+                                    Some((index, e.position.x, this.column_width(column)));
                                 cx.stop_propagation();
                                 cx.notify();
                             }),
@@ -2908,17 +4040,21 @@ impl Explorer {
             .flex()
             .items_center()
             .h(px(32.))
-            .px_2()
-            .min_w(px(self.columns.iter().sum::<f32>() + 64.))
+            .px_6()
+            .min_w(px(self.details_width()))
             .gap_4()
             .flex_shrink_0()
             .bg(rgb(p.surface))
             .border_y_1()
             .border_color(rgb(p.border))
-            .child(column("Name", Sort::Name, 0))
-            .child(column("Date modified (UTC)", Sort::Modified, 1))
-            .child(column("Type", Sort::Kind, 2))
-            .child(column("Size", Sort::Size, 3))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.show_modal(Modal::Columns, "", window, cx);
+                }),
+            )
+            .children(self.presentation.order.iter().copied().map(column))
     }
     fn file_row(&self, index: usize, grid: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette();
@@ -3017,7 +4153,7 @@ impl Explorer {
                 if activate {
                     this.clicks.clear();
                     this.select(index, Modifiers::none(), cx);
-                    this.open_entry(&entry, cx);
+                    this.open_entry(&entry, window, cx);
                 } else {
                     this.select(index, modifiers, cx);
                 }
@@ -3043,7 +4179,30 @@ impl Explorer {
                 }),
             )
             .when(!self.in_trash(), |row| {
-                row.on_drag(drag, |info: &DragFiles, _, _, cx| cx.new(|_| info.clone()))
+                row.on_drag(drag, |info: &DragFiles, _, window, cx| {
+                    #[cfg(not(test))]
+                    {
+                        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                        if let Ok(handle) = window.window_handle() {
+                            if let RawWindowHandle::AppKit(handle) = handle.as_raw() {
+                                // Native URL dragging supports Finder, other apps, and our
+                                // existing ExternalPaths drop targets, including other panes.
+                                if unsafe {
+                                    native::begin_file_drag(handle.ns_view.as_ptr(), &info.paths)
+                                }
+                                .unwrap_or(false)
+                                {
+                                    window.defer(cx, |window, cx| {
+                                        cx.stop_active_drag(window);
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(test)]
+                    let _ = window;
+                    cx.new(|_| info.clone())
+                })
             });
         if navigable && !self.in_trash() {
             row = row
@@ -3072,108 +4231,208 @@ impl Explorer {
                     );
                 }));
         }
-        if grid {
-            row.flex_col()
+        let git_badge = self.tab().git.as_ref().and_then(|g| g.badge(&e.path));
+        let view = self.view();
+        let name_cell = |with_icon: bool| {
+            div()
+                .flex()
                 .items_center()
-                .justify_center()
-                .w_full()
-                .h(px(138.))
-                .p_3()
                 .gap_2()
-                .border_1()
-                .border_color(rgb(if selected { p.accent } else { p.bg }))
+                .min_w_0()
+                .when(with_icon, |d| {
+                    d.child(item_icon(
+                        e.icon(),
+                        color,
+                        if grid { view.icon() } else { 20. },
+                    ))
+                })
                 .child(
                     div()
-                        .size(px(53.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(item_icon(e.icon(), color, 48.)),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .text_center()
-                        .text_size(px(12.))
+                        .flex_1()
+                        .min_w_0()
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .child(name),
+                        .text_size(px(12.))
+                        .child(name.clone()),
                 )
+                .when_some(e.content_match, |d, (line, col)| {
+                    d.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(p.accent))
+                            .child(format!("Line {line}:{col}")),
+                    )
+                })
+                .when_some(git_badge, |d, badge| {
+                    d.child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(badge.color()))
+                            .child(badge.code()),
+                    )
+                })
+        };
+        if grid {
+            row.w_full()
+                .h(px(view.height() - if view.vertical() { 16. } else { 4. }))
+                .p_2()
+                .gap_2()
+                .when(view.vertical(), |d| {
+                    d.flex_col().items_center().justify_center()
+                })
+                .when(!view.vertical(), |d| d.items_center().py_1())
+                .border_1()
+                .border_color(rgb(if selected { p.accent } else { p.bg }))
+                .child(item_icon(e.icon(), color, view.icon()))
                 .child(
                     div()
-                        .text_size(px(10.))
-                        .text_color(rgb(p.muted))
-                        .child(if e.directory {
-                            format!("{} · {}", e.kind, self.size_label(&e, false))
+                        .flex_1()
+                        .min_w_0()
+                        .when(view.vertical(), |d| d.w_full().text_center())
+                        .child(if view.vertical() {
+                            div()
+                                .text_size(px(12.))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(name.clone())
+                                .into_any_element()
                         } else {
-                            self.size_label(&e, false)
+                            name_cell(false).into_any_element()
+                        })
+                        .when(!matches!(view, View::SmallIcons | View::List), |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(p.muted))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(format!("{} · {}", e.kind, self.size_label(&e, false))),
+                            )
+                        })
+                        .when(view == View::Content, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(p.muted))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(format!(
+                                        "{} · {}",
+                                        fs::date(e.modified),
+                                        e.path.parent().unwrap_or(&e.path).display()
+                                    )),
+                            )
+                        })
+                        .when(view.vertical(), |d| {
+                            d.when_some(git_badge, |d, badge| {
+                                d.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(rgb(badge.color()))
+                                        .child(badge.code()),
+                                )
+                            })
                         }),
                 )
                 .into_any_element()
         } else {
             row.items_center()
                 .w_full()
-                .h(px(33.))
+                .h(px(view.height()))
                 .px_2()
                 .gap_4()
-                .child(
+                .children(self.presentation.order.iter().map(|&column| {
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .w(px(self.columns[0]))
+                        .w(px(self.column_width(column)))
                         .flex_shrink_0()
-                        .child(item_icon(e.icon(), color, 20.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .text_size(px(12.))
-                                .child(name),
-                        ),
-                )
-                .child(
-                    div()
-                        .w(px(self.columns[1]))
-                        .flex_shrink_0()
-                        .text_size(px(11.))
-                        .text_color(rgb(p.muted))
-                        .child(fs::date(e.modified)),
-                )
-                .child(
-                    div()
-                        .w(px(self.columns[2]))
-                        .flex_shrink_0()
-                        .text_size(px(11.))
-                        .text_color(rgb(p.muted))
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .child(e.kind.clone()),
-                )
-                .child(
-                    div()
-                        .w(px(self.columns[3]))
-                        .flex_shrink_0()
                         .text_size(px(11.))
                         .text_color(rgb(p.muted))
-                        .child(self.size_label(&e, false)),
-                )
+                        .child(if column == Column::Name {
+                            name_cell(true).into_any_element()
+                        } else {
+                            div()
+                                .child(if column == Column::Size {
+                                    self.size_label(&e, false)
+                                } else {
+                                    column.text(&e)
+                                })
+                                .into_any_element()
+                        })
+                }))
                 .into_any_element()
+        }
+    }
+    fn display_row(&self, row: usize, cx: &mut Context<Self>) -> AnyElement {
+        let view = self.view();
+        let p = self.palette();
+        match self.display_rows.get(row) {
+            Some(views::Row::Header { key, label, count }) => {
+                let key = key.clone();
+                let collapsed = self.collapsed.contains(&key);
+                div()
+                    .id(("group", row))
+                    .debug_selector(move || format!("group-header-{row}"))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(32.))
+                    .px_4()
+                    .w_full()
+                    .bg(rgb(p.surface))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .child(icon(
+                        if collapsed { "forward" } else { "down" },
+                        p.muted,
+                        12.,
+                    ))
+                    .child(format!("{label} ({count})"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.collapsed.remove(&key) {
+                            this.collapsed.insert(key.clone());
+                        }
+                        this.rebuild_rows();
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
+            Some(views::Row::Items(range)) => div()
+                .flex()
+                .gap_3()
+                .px_4()
+                .w_full()
+                .h(px(view.height()))
+                .children(range.clone().map(|i| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.file_row(i, !view.details(), cx))
+                }))
+                .children((range.len()..view.columns()).map(|_| div().flex_1().min_w_0()))
+                .into_any_element(),
+            None => div().into_any_element(),
         }
     }
     fn files(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = self.palette();
-        let grid = self.settings.grid;
+        let view = self.view();
+        let grid = !view.details();
         let count = self.visible.len();
-        let rows = if grid { count.div_ceil(4) } else { count };
-        div()
+        let rows = count.div_ceil(view.columns());
+        let mut area = div()
             .id("files-area")
+            .overflow_hidden()
             .overflow_x_scroll()
+            .track_scroll(&self.files_horizontal_scroll)
             .debug_selector(|| "files-area".to_owned())
             .flex()
             .flex_col()
@@ -3182,8 +4441,20 @@ impl Explorer {
             .min_h_0()
             .bg(rgb(p.bg))
             .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.focus.focus(window);
+                    if !this.type_ahead.prefix().is_empty() {
+                        this.type_ahead.clear();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.type_ahead.clear();
+                    this.focus.focus(window);
                     this.menu = Some(MenuState {
                         position: event.position,
                         kind: MenuKind::Background,
@@ -3204,57 +4475,59 @@ impl Explorer {
             })
             .when(!grid, |d| d.child(self.column_header(cx)))
             .when(count > 0, |d| {
-                d.child(
-                    uniform_list(
+                if self.presentation.group != Group::None {
+                    let entity = cx.entity();
+                    let mut items = list(self.grouped_scroll.clone(), move |row, _, cx| {
+                        entity.update(cx, |this, cx| this.display_row(row, cx))
+                    })
+                    .flex_1()
+                    .min_h_0()
+                    .w_full();
+                    if !grid {
+                        items = items.min_w(px(self.details_width()));
+                    }
+                    items.style().restrict_scroll_to_axis = Some(true);
+                    d.child(items)
+                } else {
+                    let mut items = uniform_list(
                         "file-list",
                         rows,
                         cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                             range
                                 .map(|row| {
-                                    if grid {
-                                        div()
-                                            .flex()
-                                            .gap_3()
-                                            .px_4()
-                                            .py_2()
-                                            .w_full()
-                                            .h(px(154.))
-                                            .children(
-                                                (row * 4..((row + 1) * 4).min(this.visible.len()))
-                                                    .map(|i| {
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .child(this.file_row(i, true, cx))
-                                                    }),
-                                            )
-                                            .children(
-                                                (0..(4
-                                                    - (((row + 1) * 4).min(this.visible.len())
-                                                        - row * 4)))
-                                                    .map(|_| div().flex_1()),
-                                            )
-                                            .into_any_element()
-                                    } else {
-                                        div()
-                                            .px_4()
-                                            .w_full()
-                                            .h(px(33.))
-                                            .child(this.file_row(row, false, cx))
-                                            .into_any_element()
-                                    }
+                                    let start = row * view.columns();
+                                    let end = (start + view.columns()).min(this.visible.len());
+                                    div()
+                                        .flex()
+                                        .gap_3()
+                                        .px_4()
+                                        .w_full()
+                                        .h(px(view.height()))
+                                        .children((start..end).map(|i| {
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(this.file_row(i, grid, cx))
+                                        }))
+                                        .children(
+                                            (end - start..view.columns())
+                                                .map(|_| div().flex_1().min_w_0()),
+                                        )
+                                        .into_any_element()
                                 })
                                 .collect::<Vec<_>>()
                         }),
                     )
                     .track_scroll(self.scroll.clone())
-                    .when(!grid, |list| {
-                        list.min_w(px(self.columns.iter().sum::<f32>() + 64.))
-                    })
                     .flex_1()
                     .min_h_0()
-                    .w_full(),
-                )
+                    .w_full();
+                    if !grid {
+                        items = items.min_w(px(self.details_width()));
+                    }
+                    items.style().restrict_scroll_to_axis = Some(true);
+                    d.child(items)
+                }
             })
             .when(count == 0, |d| {
                 d.child(
@@ -3311,7 +4584,10 @@ impl Explorer {
                             ))
                         }),
                 )
-            })
+            });
+        // A vertical wheel reaching the bottom must not become a horizontal pan.
+        area.style().restrict_scroll_to_axis = Some(true);
+        area
     }
     fn preview(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
@@ -3428,9 +4704,27 @@ impl Explorer {
                                 .child(e.kind.clone()),
                         )
                         .child(detail("Size", self.size_label(&e, true), p))
-                        .child(detail("Modified (UTC)", fs::date(e.modified), p))
+                        .when_some(e.content_match, |d, (line, col)| {
+                            d.child(detail(
+                                "Content match",
+                                format!("Line {line}, column {col}"),
+                                p,
+                            ))
+                        })
+                        .when_some(self.tab().git.as_ref(), |d, git| {
+                            let status_label = git
+                                .badge(&e.path)
+                                .map(|b| format!("{} ({})", b.label(), b.code()))
+                                .unwrap_or_else(|| "Clean".into());
+                            d.child(detail(
+                                "Git status",
+                                format!("{} · {}", git.branch, status_label),
+                                p,
+                            ))
+                        })
+                        .child(detail("Modified", fs::date(e.modified), p))
                         .when_some(e.created, |d, date| {
-                            d.child(detail("Created (UTC)", fs::date(date), p))
+                            d.child(detail("Created", fs::date(date), p))
                         })
                         .child(detail(
                             "Permissions",
@@ -3585,6 +4879,16 @@ impl Explorer {
                         }
                     ))
             })
+            .when(!self.type_ahead.prefix().is_empty(), |d| {
+                d.child(
+                    div()
+                        .max_w(px(240.))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(format!("Jump to: {}", self.type_ahead.prefix())),
+                )
+            })
             .child(div().flex_1())
             .when(self.tab().loading, |d| d.child("Searching…"))
             .when(self.size_worker.is_some(), |d| {
@@ -3596,6 +4900,31 @@ impl Explorer {
             } else {
                 "Details"
             })
+    }
+    fn menu_checked(&self, action: Action) -> bool {
+        match action {
+            Action::ExtraLargeIcons => self.view() == View::ExtraLargeIcons,
+            Action::Grid => self.view() == View::LargeIcons,
+            Action::MediumIcons => self.view() == View::MediumIcons,
+            Action::SmallIcons => self.view() == View::SmallIcons,
+            Action::SimpleList => self.view() == View::List,
+            Action::List => self.view() == View::Details,
+            Action::Tiles => self.view() == View::Tiles,
+            Action::Content => self.view() == View::Content,
+            Action::Compact => self.view() == View::Compact,
+            Action::GroupNone => self.presentation.group == Group::None,
+            Action::GroupKind => self.presentation.group == Group::Kind,
+            Action::GroupExtension => self.presentation.group == Group::Extension,
+            Action::GroupModified => self.presentation.group == Group::Modified,
+            Action::GroupSize => self.presentation.group == Group::Size,
+            _ => false,
+        }
+    }
+    fn tool_operations_busy(&self, cx: &App) -> bool {
+        self.tabs.iter().any(|t| {
+            t.archive.as_ref().is_some_and(|a| a.read(cx).busy())
+                || t.screenshots.as_ref().is_some_and(|s| s.read(cx).busy())
+        })
     }
     fn context_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
@@ -3626,6 +4955,23 @@ impl Explorer {
             ],
             MenuKind::View => vec![
                 (
+                    Action::ExtraLargeIcons,
+                    "Extra large icons",
+                    "grid",
+                    "",
+                    true,
+                ),
+                (Action::Grid, "Large icons", "grid", "⌘2", true),
+                (Action::MediumIcons, "Medium icons", "grid", "", true),
+                (Action::SmallIcons, "Small icons", "grid", "", true),
+                (Action::SimpleList, "List", "list", "", true),
+                (Action::List, "Details", "list", "⌘1", true),
+                (Action::Tiles, "Tiles", "grid", "", true),
+                (Action::Content, "Content", "list", "", true),
+                (Action::Compact, "Compact details", "list", "", true),
+                (Action::GroupMenu, "Group by…", "sort", "", true),
+                (Action::Columns, "Choose columns…", "list", "", true),
+                (
                     Action::FolderSizes,
                     "Calculate all folder sizes",
                     "drive",
@@ -3639,8 +4985,6 @@ impl Explorer {
                     "",
                     self.size_worker.is_some(),
                 ),
-                (Action::Grid, "Large icons", "grid", "⌘2", true),
-                (Action::List, "Details", "list", "⌘1", true),
                 (
                     Action::Hidden,
                     if self.settings.hidden {
@@ -3673,6 +5017,24 @@ impl Explorer {
                     "sun",
                     "",
                     true,
+                ),
+            ],
+            MenuKind::Group => vec![
+                (Action::GroupNone, "None", "list", "", true),
+                (Action::GroupKind, "Type", "grid", "", true),
+                (Action::GroupExtension, "Extension", "file", "", true),
+                (Action::GroupModified, "Date modified", "refresh", "", true),
+                (Action::GroupSize, "Size", "drive", "", true),
+                (
+                    Action::GroupDirection,
+                    if self.presentation.group_descending {
+                        "Ascending groups"
+                    } else {
+                        "Descending groups"
+                    },
+                    "sort",
+                    "",
+                    self.presentation.group != Group::None,
                 ),
             ],
             MenuKind::Background if self.in_trash() => vec![
@@ -3713,6 +5075,13 @@ impl Explorer {
                 (Action::NewFolder, "New folder", "plus", "⇧⌘N", idle),
                 (Action::NewFile, "New file", "file", "", idle),
                 (Action::Paste, "Paste", "paste", "⌘V", true),
+                (
+                    Action::StorageAnalyzer,
+                    "Find large folders…",
+                    "drive",
+                    "",
+                    true,
+                ),
                 (Action::CopyPath, "Copy as path", "copy", "⌥⌘C", true),
                 (
                     Action::Undo,
@@ -3723,10 +5092,24 @@ impl Explorer {
                 ),
                 (Action::Pin, "Pin / unpin folder", "pin", "", true),
                 (Action::Terminal, "Open in Terminal", "terminal", "", true),
+                (
+                    Action::BuiltinTerminal,
+                    "Open Built-in Terminal",
+                    "terminal",
+                    "",
+                    true,
+                ),
                 (Action::Reveal, "Show in Finder", "folder", "", true),
                 (Action::Properties, "Folder properties", "info", "⌘I", true),
             ],
             MenuKind::Selection => vec![
+                (
+                    Action::StorageAnalyzer,
+                    "Find large folders…",
+                    "drive",
+                    "",
+                    n == 1 && self.selected_entries()[0].navigable(),
+                ),
                 (Action::BatchRename, "Batch rename…", "rename", "", n > 0),
                 (
                     Action::CopyOther,
@@ -3743,6 +5126,7 @@ impl Explorer {
                     n > 0 && self.other.is_some(),
                 ),
                 (Action::Open, "Open", "folder", "↵", n > 0),
+                (Action::OpenWith, "Open With…", "forward", "", n > 0),
                 (
                     Action::EditText,
                     "Edit as text",
@@ -3759,6 +5143,13 @@ impl Explorer {
                 ),
                 (Action::QuickLook, "Quick Look", "eye", "Space", n > 0),
                 (Action::Terminal, "Open in Terminal", "terminal", "", true),
+                (
+                    Action::BuiltinTerminal,
+                    "Open Built-in Terminal",
+                    "terminal",
+                    "",
+                    true,
+                ),
                 (Action::Copy, "Copy", "copy", "⌘C", n > 0),
                 (Action::Cut, "Cut", "cut", "⌘X", n > 0),
                 (Action::CopyPath, "Copy as path", "copy", "⌥⌘C", n > 0),
@@ -3819,6 +5210,7 @@ impl Explorer {
                         .map(|(action, label, glyph, shortcut, enabled)| {
                             div()
                                 .id(("menu", action as usize))
+                                .debug_selector(move || format!("menu-action-{}", action as usize))
                                 .when(action == Action::NewFolder, |d| {
                                     d.debug_selector(|| "menu-new-folder".to_owned())
                                 })
@@ -3839,6 +5231,9 @@ impl Explorer {
                                 })
                                 .when(action == Action::Terminal, |d| {
                                     d.debug_selector(|| "menu-terminal".to_owned())
+                                })
+                                .when(action == Action::BuiltinTerminal, |d| {
+                                    d.debug_selector(|| "menu-builtin-terminal".into())
                                 })
                                 .when(action == Action::FolderSizes, |d| {
                                     d.debug_selector(|| "menu-folder-sizes".to_owned())
@@ -3874,7 +5269,15 @@ impl Explorer {
                                         move |this, _, window, cx| this.perform(action, window, cx),
                                     ))
                                 })
-                                .child(icon(glyph, p.muted, 15.))
+                                .child(icon(
+                                    if self.menu_checked(action) {
+                                        "check"
+                                    } else {
+                                        glyph
+                                    },
+                                    p.muted,
+                                    15.,
+                                ))
                                 .child(label)
                                 .child(div().flex_1())
                                 .child(
@@ -3946,13 +5349,273 @@ impl Explorer {
                 "Type a query, then press Enter to search subfolders.",
                 "Done",
             ),
+            Modal::CommandPalette => (
+                "Command palette & fuzzy jump",
+                "Type a command, folder, or file name (prefix with > for commands only).",
+                "Run",
+            ),
+            Modal::Columns => (
+                "Choose columns",
+                "Toggle columns and use the arrows to change their order. Name stays visible.",
+                "Done",
+            ),
+            Modal::OpenWith { .. } => (
+                "Open With",
+                "Choose an application for the selected files.",
+                "Done",
+            ),
         };
         let input = matches!(modal, Modal::Create { .. } | Modal::Rename(_));
         let mut content = div().flex().flex_col().gap_3();
         match modal {
+            Modal::Columns => {
+                let mut columns = self.presentation.order.clone();
+                columns.extend(
+                    Column::ALL
+                        .into_iter()
+                        .filter(|c| !self.presentation.order.contains(c)),
+                );
+                content = content.children(columns.into_iter().map(|column| {
+                    let checked = self.presentation.order.contains(&column);
+                    let position = self.presentation.order.iter().position(|c| *c == column);
+                    let move_button = |up: bool| {
+                        div()
+                            .id((
+                                if up { "column-up" } else { "column-down" },
+                                column as usize,
+                            ))
+                            .debug_selector(move || {
+                                format!(
+                                    "column-{}-{}",
+                                    if up { "up" } else { "down" },
+                                    column as usize
+                                )
+                            })
+                            .px_2()
+                            .py_1()
+                            .cursor_pointer()
+                            .text_color(rgb(p.muted))
+                            .child(if up { "↑" } else { "↓" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(index) =
+                                    this.presentation.order.iter().position(|c| *c == column)
+                                {
+                                    let next = if up {
+                                        index.saturating_sub(1)
+                                    } else {
+                                        (index + 1).min(this.presentation.order.len() - 1)
+                                    };
+                                    this.presentation.order.swap(index, next);
+                                    this.save();
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                            }))
+                    };
+                    div()
+                        .id(("choose-column", column as usize))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(p.surface))
+                        .child(
+                            div()
+                                .id(("toggle-column", column as usize))
+                                .debug_selector(move || {
+                                    format!("toggle-column-{}", column as usize)
+                                })
+                                .flex_1()
+                                .cursor_pointer()
+                                .text_size(px(12.))
+                                .child(format!(
+                                    "{}  {}",
+                                    if checked { "☑" } else { "☐" },
+                                    column.label()
+                                ))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if column != Column::Name {
+                                        if let Some(i) = this
+                                            .presentation
+                                            .order
+                                            .iter()
+                                            .position(|c| *c == column)
+                                        {
+                                            this.presentation.order.remove(i);
+                                        } else {
+                                            this.presentation.order.push(column);
+                                        }
+                                        this.save();
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .when(position.is_some(), |d| {
+                            d.child(move_button(true)).child(move_button(false))
+                        })
+                }));
+            }
+            Modal::OpenWith {
+                paths,
+                applications,
+            } => {
+                let paths = paths.clone();
+                content = content
+                    .children(applications.iter().enumerate().map(|(i, app)| {
+                        let app = app.clone();
+                        let paths = paths.clone();
+                        div()
+                            .id(("open-with-app", i))
+                            .debug_selector(move || format!("open-with-app-{i}"))
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(p.surface))
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .child(app.name.clone())
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(p.muted))
+                                    .child(app.path.to_string_lossy().into_owned()),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.close_modal(window, cx);
+                                this.launch_with(app.path.clone(), paths.clone());
+                            }))
+                    }))
+                    .child(
+                        div()
+                            .id("open-with-other")
+                            .debug_selector(|| "open-with-other".into())
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(p.surface))
+                            .cursor_pointer()
+                            .child("Choose another application…")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let paths = paths.clone();
+                                this.close_modal(window, cx);
+                                let picker = cx.prompt_for_paths(PathPromptOptions {
+                                    files: true,
+                                    directories: true,
+                                    multiple: false,
+                                    prompt: Some("Choose an application (.app)".into()),
+                                });
+                                cx.spawn(async move |this, cx| match picker.await {
+                                    Ok(Ok(Some(apps))) => {
+                                        if let Some(app) = apps.first() {
+                                            let app = app.clone();
+                                            let _ = this
+                                                .update(cx, |this, _| this.launch_with(app, paths));
+                                        }
+                                    }
+                                    Ok(Err(error)) => {
+                                        let _ = this.update(cx, |this, cx| {
+                                            this.result(
+                                                Err(std::io::Error::other(error.to_string())),
+                                                cx,
+                                            )
+                                        });
+                                    }
+                                    _ => {}
+                                })
+                                .detach();
+                            })),
+                    );
+            }
+            Modal::CommandPalette => {
+                let items = self.palette_items(cx);
+                let active_idx = self.palette_index.min(items.len().saturating_sub(1));
+                content = content
+                    .child(
+                        div()
+                            .id("command-palette-input")
+                            .debug_selector(|| "command-palette-input".into())
+                            .border_1()
+                            .border_color(rgb(p.accent))
+                            .rounded_md()
+                            .bg(rgb(p.surface))
+                            .child(self.palette_query.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("command-palette-list")
+                            .debug_selector(|| "command-palette-list".into())
+                            .max_h(px(340.))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(items.into_iter().enumerate().map(|(idx, item)| {
+                                let selected = idx == active_idx;
+                                let target = item.target.clone();
+                                div()
+                                    .id(("palette-item", idx))
+                                    .debug_selector(move || format!("palette-item-{idx}"))
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(rgb(if selected { p.selected } else { p.bg }))
+                                    .hover(move |s| {
+                                        s.bg(rgb(if selected { p.selected } else { p.hover }))
+                                    })
+                                    .child(item_icon(item.glyph, p.accent, 18.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
+                                                    .child(item.title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .text_color(rgb(p.muted))
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
+                                                    .child(item.subtitle),
+                                            ),
+                                    )
+                                    .when(!item.shortcut.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(rgb(p.surface))
+                                                .text_size(px(10.))
+                                                .text_color(rgb(p.muted))
+                                                .child(item.shortcut),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.close_modal(window, cx);
+                                        this.run_palette_target(target.clone(), window, cx);
+                                    }))
+                            })),
+                    );
+            }
             Modal::BatchRename(_) => {
                 content = content
-                    .child("Pattern: {name}, {ext}, {n}, {n:03}, {date} (modified date in UTC)")
+                    .child("Pattern: {name}, {ext}, {n}, {n:03}, {date} (local modified date)")
                     .child(self.batch_pattern.clone())
                     .child(
                         div()
@@ -3961,7 +5624,18 @@ impl Explorer {
                             .child(div().flex_1().child(self.batch_find.clone()))
                             .child(div().flex_1().child(self.batch_replace.clone()))
                             .child(div().w(px(90.)).child(self.batch_start.clone())),
-                    );
+                    )
+                    .child(div().flex().flex_wrap().items_center().gap_2().child("Match:")
+                        .children(explorer::batch::MatchScope::ALL.into_iter().map(|scope| {
+                            let selected=self.batch_scope==scope;
+                            div().id(("batch-match",scope as usize))
+                                .debug_selector(move||format!("batch-match-{}",scope.label().to_lowercase()))
+                                .px_2().py_1().rounded_md().border_1().border_color(rgb(if selected {p.accent}else{p.border}))
+                                .bg(rgb(if selected {p.selected}else{p.surface})).text_size(px(11.)).cursor_pointer().child(scope.label())
+                                .on_click(cx.listener(move|this,_,_,cx|{this.batch_scope=scope;this.modal_error=None;cx.notify();}))
+                        })))
+                    .child(div().text_size(px(11.)).text_color(rgb(p.muted)).child(self.batch_scope.hint()))
+                    .child(div().text_size(px(11.)).text_color(rgb(p.muted)).child("Case-sensitive, literal matching in the base name. Leave replacement empty to remove matches. Include {ext} to keep the extension and {n} only for numbering."));
                 content = match self.batch_plan(cx) {
                     Ok(plan) => content
                         .child(format!("{} items will change", plan.len()))
@@ -4058,10 +5732,8 @@ impl Explorer {
                         .child(detail("Kind", e.kind.clone(), p))
                         .child(detail("Location", e.path.to_string_lossy().into_owned(), p))
                         .child(detail("Size", self.size_label(e, true), p))
-                        .child(detail("Modified (UTC)", fs::date(e.modified), p))
-                        .when_some(e.created, |d, t| {
-                            d.child(detail("Created (UTC)", fs::date(t), p))
-                        })
+                        .child(detail("Modified", fs::date(e.modified), p))
+                        .when_some(e.created, |d, t| d.child(detail("Created", fs::date(t), p)))
                         .child(detail("Permissions", format!("{:o}", e.mode & 0o777), p));
                     if e.symlink {
                         content = content.child(detail(
@@ -4132,7 +5804,7 @@ impl Explorer {
             }
             Modal::Help => {
                 content=content.children([
-                ("New / close tab","⌘T / ⌘W"),("Go to path / search","⌘L / ⌘F"),("Search subfolders","Enter in search field"),
+                ("Command palette / jump","⌘K / ⌘P"),("New / close tab","⌘T / ⌘W"),("Go to path / search","⌘L / ⌘F"),("Search subfolders","Enter in search field"),
                 ("Back / forward / up","⌘[ / ⌘] / ⌘↑"),("Open / Quick Look","Enter / Space"),("Copy / cut / paste","⌘C / ⌘X / ⌘V"),("Copy as path","⌥⌘C"),
                 ("New folder / rename","⇧⌘N / F2"),("Duplicate / undo","⌘D / ⌘Z"),("Move to Trash","⌘Backspace"),
                 ("Select multiple / range","⌘Click / ⇧Click"),("List / grid view","⌘1 / ⌘2"),("Hidden files / preview","⇧⌘. / ⇧⌘P"),
@@ -4202,24 +5874,30 @@ impl Explorer {
                                 .flex()
                                 .justify_end()
                                 .gap_3()
-                                .when(!matches!(modal, Modal::Properties(_) | Modal::Help), |d| {
-                                    d.child(
-                                        div()
-                                            .id("modal-cancel")
-                                            .debug_selector(|| "modal-cancel".to_owned())
-                                            .px_4()
-                                            .py_2()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .bg(rgb(p.surface))
-                                            .border_1()
-                                            .border_color(rgb(p.border))
-                                            .child("Cancel")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.close_modal(window, cx)
-                                            })),
-                                    )
-                                })
+                                .when(
+                                    !matches!(
+                                        modal,
+                                        Modal::Properties(_) | Modal::Help | Modal::Columns
+                                    ),
+                                    |d| {
+                                        d.child(
+                                            div()
+                                                .id("modal-cancel")
+                                                .debug_selector(|| "modal-cancel".to_owned())
+                                                .px_4()
+                                                .py_2()
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .bg(rgb(p.surface))
+                                                .border_1()
+                                                .border_color(rgb(p.border))
+                                                .child("Cancel")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.close_modal(window, cx)
+                                                })),
+                                        )
+                                    },
+                                )
                                 .child(
                                     div()
                                         .id("modal-submit")
@@ -4257,7 +5935,20 @@ impl Focusable for Explorer {
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(duplicates) = &self.tab().duplicates {
-            duplicates.update(cx, |duplicates, cx| duplicates.set_dark(self.settings.dark, cx));
+            duplicates.update(cx, |duplicates, cx| {
+                duplicates.set_dark(self.settings.dark, cx)
+            });
+        }
+        if let Some(storage) = &self.tab().storage {
+            storage.update(cx, |storage, cx| storage.set_dark(self.settings.dark, cx));
+        }
+        if let Some(archive) = &self.tab().archive {
+            archive.update(cx, |archive, cx| archive.set_dark(self.settings.dark, cx));
+        }
+        if let Some(screenshots) = &self.tab().screenshots {
+            screenshots.update(cx, |screenshots, cx| {
+                screenshots.set_dark(self.settings.dark, cx)
+            });
         }
         let p = self.palette();
         let pointer_view = cx.entity().downgrade();
@@ -4315,7 +6006,7 @@ impl Render for Explorer {
                             if phase == DispatchPhase::Capture
                                 && event.pressed_button == Some(MouseButton::Left)
                             {
-                                let resized=motion_view.update(cx,|this,cx|{if let Some((index,start,width))=this.resizing{this.columns[index]=(width+f32::from(event.position.x-start)).clamp(64.,1000.);cx.notify();true}else{false}}).unwrap_or(false);
+                                let resized=motion_view.update(cx,|this,cx|{if let Some((index,start,width))=this.resizing{let width=(width+f32::from(event.position.x-start)).clamp(64.,1000.);if index<4{this.columns[index]=width;}else{this.presentation.widths[index-4]=width as u16;}cx.notify();true}else{false}}).unwrap_or(false);
                                 if resized{cx.stop_propagation();return;}
                                 let suppress = motion_view
                                     .update(cx, |this, _| {
@@ -4343,10 +6034,16 @@ impl Render for Explorer {
             )
             .when(!self.workspace_child,|d|d.child(self.titlebar(cx)))
             .child(self.tabstrip(cx))
+            .when_some(self.tab().terminal.clone(), |d, terminal| d.child(div().flex_1().min_h_0().min_w_0().overflow_hidden().child(terminal)))
             .when_some(self.tab().duplicates.clone(), |d, duplicates| {
                 d.child(div().flex_1().min_h_0().child(duplicates))
             })
-            .when(self.tab().duplicates.is_none(), |d| {
+            .when_some(self.tab().storage.clone(), |d, storage| {
+                d.child(div().flex_1().min_h_0().child(storage))
+            })
+            .when_some(self.tab().archive.clone(),|d,archive|d.child(div().flex_1().min_h_0().child(archive)))
+            .when_some(self.tab().screenshots.clone(),|d,screenshots|d.child(div().flex_1().min_h_0().child(screenshots)))
+            .when(!self.tab().is_tool(), |d| {
                 d.child(self.navigation(cx))
                     .child(self.toolbar(cx))
                     .child(
@@ -4355,7 +6052,9 @@ impl Render for Explorer {
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .when(!self.pane_mode,|d|d.child(self.sidebar(cx)))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .when(!self.pane_mode, |d| d.child(self.sidebar(cx)))
                             .child(self.files(cx))
                             .when(self.settings.preview, |d| d.child(self.preview(cx))),
                     )
@@ -4410,10 +6109,22 @@ impl Render for Explorer {
                 )
             })
             .child(self.activity(cx))
-            .when(self.tab().duplicates.is_none(), |d| d.child(self.status()))
+            .when(!self.tab().is_tool(), |d| d.child(self.status()))
             .when_some(self.context_menu(window, cx), |d, menu| d.child(menu))
             .when_some(self.modal(cx), |d, modal| d.child(modal))
     }
+}
+fn fuzzy_subsequence(haystack: &str, needle: &str) -> bool {
+    let mut chars = needle.chars().peekable();
+    for c in haystack.chars() {
+        if chars.peek() == Some(&c) {
+            chars.next();
+        }
+        if chars.peek().is_none() {
+            return true;
+        }
+    }
+    chars.peek().is_none()
 }
 impl Drop for Explorer {
     fn drop(&mut self) {
@@ -4470,6 +6181,7 @@ fn detail(label: &str, value: String, p: Palette) -> Div {
 }
 
 pub struct Workspace {
+    closing: bool,
     left: Entity<Explorer>,
     right: Option<Entity<Explorer>>,
     split: bool,
@@ -4480,8 +6192,8 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let weak = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            weak.update(cx, |workspace, cx| workspace.allow_close(cx))
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |workspace, cx| workspace.request_close(window, cx))
                 .unwrap_or(true)
         });
         let left = cx.new(|cx| {
@@ -4491,11 +6203,14 @@ impl Workspace {
         });
         cx.observe(&left, |_, _, cx| cx.notify()).detach();
         let split = left.read(cx).settings.split;
-        cx.subscribe_in(&left, window, |this, _, _: &ExplorerEvent, window, cx| {
-            this.toggle(window, cx)
-        })
+        cx.subscribe_in(
+            &left,
+            window,
+            |this, _, event: &ExplorerEvent, window, cx| this.pane_event(event, window, cx),
+        )
         .detach();
         let mut workspace = Self {
+            closing: false,
             left,
             right: None,
             split: false,
@@ -4508,20 +6223,72 @@ impl Workspace {
         }
         workspace
     }
+    fn pane_event(&mut self, event: &ExplorerEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            ExplorerEvent::Split => self.toggle(window, cx),
+            ExplorerEvent::CancelClose => self.closing = false,
+            ExplorerEvent::TerminalsChanged if self.closing => {
+                if self.request_close(window, cx) {
+                    window.remove_window();
+                }
+            }
+            _ => {}
+        }
+    }
+    fn review_terminal(
+        &mut self,
+        reason: crate::terminal_window::Pending,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .left
+            .update(cx, |p, cx| p.review_terminal(reason, window, cx))
+        {
+            return true;
+        }
+        if let Some(right) = self.right.clone() {
+            let live = right
+                .read(cx)
+                .tabs
+                .iter()
+                .any(|t| t.terminal.as_ref().is_some_and(|t| t.read(cx).running()));
+            if live {
+                if !self.split {
+                    self.toggle(window, cx);
+                }
+                return right.update(cx, |p, cx| p.review_terminal(reason, window, cx));
+            }
+        }
+        false
+    }
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.allow_close(cx) {
+            self.closing = false;
+            return false;
+        }
+        if self.review_terminal(crate::terminal_window::Pending::HostClose, window, cx) {
+            self.closing = true;
+            false
+        } else {
+            self.closing = false;
+            true
+        }
+    }
     fn allow_close(&mut self, cx: &mut Context<Self>) -> bool {
         let panes = std::iter::once(self.left.clone()).chain(self.right.iter().cloned());
         let mut allowed = true;
         for pane in panes {
             let busy = {
                 let pane = pane.read(cx);
-                pane.running.is_some() || !pane.queue.is_empty()
+                pane.running.is_some() || !pane.queue.is_empty() || pane.tool_operations_busy(cx)
             };
             if busy {
                 allowed = false;
                 pane.update(cx, |pane, cx| {
                     pane.queue_visible = true;
                     pane.notice = Some((
-                        "Finish or cancel transfers before closing this window.".into(),
+                        "Finish or cancel transfers, and stop screenshots/archive operations before closing this window.".into(),
                         true,
                     ));
                     cx.notify();
@@ -4534,11 +6301,11 @@ impl Workspace {
         if self.split
             && self.right.as_ref().is_some_and(|right| {
                 let right = right.read(cx);
-                right.running.is_some() || !right.queue.is_empty()
+                right.running.is_some() || !right.queue.is_empty() || right.tool_operations_busy(cx)
             })
         {
             self.notice =
-                Some("Finish or cancel the other pane's transfers before hiding it.".into());
+                Some("Finish or cancel the other pane's transfers, screenshots, and archive operations before hiding it.".into());
             cx.notify();
             return;
         }
@@ -4555,9 +6322,11 @@ impl Workspace {
                 view.load(0, false, cx);
                 view
             });
-            cx.subscribe_in(&right, window, |this, _, _: &ExplorerEvent, window, cx| {
-                this.toggle(window, cx)
-            })
+            cx.subscribe_in(
+                &right,
+                window,
+                |this, _, event: &ExplorerEvent, window, cx| this.pane_event(event, window, cx),
+            )
             .detach();
             cx.observe(&right, |_, _, cx| cx.notify()).detach();
             self.right = Some(right);
@@ -4616,8 +6385,22 @@ impl Workspace {
         let view = active.read(cx);
         let p = view.palette();
         let selected = !view.tab().selected.is_empty();
-        let normal = !view.in_trash() && view.tab().duplicates.is_none();
+        let normal = !view.in_trash() && !view.tab().is_tool();
         let items = [
+            (
+                Action::Screenshots,
+                "Screenshots…",
+                "camera",
+                true,
+                "tools-screenshots",
+            ),
+            (
+                Action::CommandPalette,
+                "Command palette…",
+                "search",
+                true,
+                "command-palette",
+            ),
             (
                 Action::Split,
                 if self.split {
@@ -4628,6 +6411,13 @@ impl Workspace {
                 "preview",
                 true,
                 "workspace-split",
+            ),
+            (
+                Action::StorageAnalyzer,
+                "Find large folders…",
+                "drive",
+                normal,
+                "find-large-folders",
             ),
             (
                 Action::Compare,
@@ -4890,14 +6680,15 @@ pub fn quit_blocker(cx: &mut App) -> Option<AnyWindowHandle> {
             .into_iter()
             .filter(|pane| {
                 let view = pane.read(cx);
-                view.running.is_some() || !view.queue.is_empty()
+                view.running.is_some() || !view.queue.is_empty() || view.tool_operations_busy(cx)
             })
             .collect();
         if !busy.is_empty() {
             for pane in busy {
                 pane.update(cx, |pane, cx| {
                     pane.notice = Some((
-                        "Finish or cancel queued/running transfers before quitting.".into(),
+                        "Finish or cancel transfers, and stop screenshots/archive operations before quitting."
+                            .into(),
                         true,
                     ));
                     pane.queue_visible = true;
@@ -4908,4 +6699,53 @@ pub fn quit_blocker(cx: &mut App) -> Option<AnyWindowHandle> {
         }
     }
     None
+}
+
+// Terminal tabs belong to Explorer panes, so quit review must inspect their host windows.
+pub fn review_terminal_quit(cx: &mut App) -> Option<AnyWindowHandle> {
+    for host in cx.windows() {
+        let found = if let Some(w) = host.downcast::<Workspace>() {
+            w.update(cx, |w, window, cx| {
+                w.closing = false;
+                w.review_terminal(crate::terminal_window::Pending::Quit, window, cx)
+            })
+            .unwrap_or(false)
+        } else if let Some(w) = host.downcast::<Explorer>() {
+            w.update(cx, |w, window, cx| {
+                w.review_terminal(crate::terminal_window::Pending::Quit, window, cx)
+            })
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        if found {
+            return Some(host);
+        }
+    }
+    None
+}
+pub fn clear_terminal_quit_prompts(cx: &mut App) {
+    for host in cx.windows() {
+        let mut panes = Vec::new();
+        if let Some(w) = host.downcast::<Workspace>() {
+            let _ = w.update(cx, |w, _, _| {
+                w.closing = false;
+                panes.push(w.left.clone());
+                panes.extend(w.right.iter().cloned());
+            });
+        } else if let Some(w) = host.downcast::<Explorer>() {
+            let _ = w.update(cx, |_, _, cx| panes.push(cx.entity()));
+        }
+        for pane in panes {
+            let terminals: Vec<_> = pane
+                .read(cx)
+                .tabs
+                .iter()
+                .filter_map(|t| t.terminal.clone())
+                .collect();
+            for terminal in terminals {
+                terminal.update(cx, |t, cx| t.clear_quit(cx));
+            }
+        }
+    }
 }

@@ -130,20 +130,23 @@ fn scan_cancels_before_inventory_and_during_streaming_hash() {
     let f = Fixture::new();
     f.write("big", &vec![42; 512 * 1024]);
     let cancel = AtomicBool::new(true);
-    assert_eq!(
-        scan(&f.0, Options::default(), &cancel, |_| {})
-            .err()
-            .unwrap()
-            .kind(),
-        io::ErrorKind::Interrupted
-    );
+    let report = scan(&f.0, Options::default(), &cancel, |_| {}).unwrap();
+    assert!(report.stopped);
+    assert!(report.groups.is_empty());
+    assert_eq!(report.checked, 0);
     cancel.store(false, Ordering::Relaxed);
-    let result = scan(&f.0, Options::default(), &cancel, |p| {
+    let report = scan(&f.0, Options::default(), &cancel, |p| {
         if p.bytes > 0 {
             cancel.store(true, Ordering::Relaxed);
         }
-    });
-    assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted);
+    })
+    .unwrap();
+    assert!(report.stopped);
+    assert!(
+        report.groups.is_empty(),
+        "An unfinished file must never get a checksum group"
+    );
+    assert_eq!(report.checked, 0);
 }
 #[test]
 fn truncated_inventory_never_matches_incomplete_folders() {
@@ -189,4 +192,92 @@ fn file_and_folder_names_never_share_a_group() {
     f.write("a/same", b"");
     fs::create_dir_all(f.0.join("b/same")).unwrap();
     assert!(f.scan(Mode::Name, Scope::Both, true).groups.is_empty());
+}
+
+#[test]
+fn stopping_during_a_file_keeps_completed_checksum_matches_only() {
+    for mode in [Mode::Checksum, Mode::Both] {
+        let f = Fixture::new();
+        for parent in ["a", "b", "c"] {
+            f.write(&format!("{parent}/same.bin"), &vec![7; 512 * 1024]);
+        }
+        let cancel = AtomicBool::new(false);
+        let report = scan(
+            &f.0,
+            Options {
+                mode,
+                scope: Scope::Both,
+                recursive: true,
+            },
+            &cancel,
+            |p| {
+                // Two full file hashes, then stop part way through the third file.
+                if p.hashed == 2 && p.bytes > 2 * 512 * 1024 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap();
+        assert!(report.stopped);
+        assert_eq!(report.groups.len(), 1);
+        assert!(
+            !report.groups[0].folder,
+            "Incomplete folder trees must not match"
+        );
+        assert_eq!(report.groups[0].paths.len(), 2);
+        assert_eq!(report.checked, 2);
+        assert_eq!(report.scanned, 6);
+        assert!(report.groups[0].checksum.is_some());
+    }
+}
+#[test]
+fn stopping_name_inventory_returns_the_matches_already_discovered() {
+    let f = Fixture::new();
+    for index in 0..256 {
+        fs::create_dir_all(f.0.join(format!("parent-{index}/match"))).unwrap();
+    }
+    let cancel = AtomicBool::new(false);
+    let report = scan(
+        &f.0,
+        Options {
+            mode: Mode::Name,
+            scope: Scope::Folders,
+            recursive: true,
+        },
+        &cancel,
+        |p| {
+            if p.visited >= 384 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+    )
+    .unwrap();
+    assert!(report.stopped);
+    assert_eq!(report.scanned, 384);
+    assert_eq!(report.checked, 384);
+    assert_eq!(report.groups.len(), 1);
+    assert_eq!(report.groups[0].paths.len(), 128);
+    assert!(report.groups[0].checksum.is_none());
+}
+#[test]
+fn stopped_results_exclude_completed_files_that_changed() {
+    let f = Fixture::new();
+    let paths: Vec<_> = ["a", "b", "c"]
+        .into_iter()
+        .map(|name| f.write(name, b"same"))
+        .collect();
+    let cancel = AtomicBool::new(false);
+    let report = scan(&f.0, Options::default(), &cancel, |p| {
+        if p.hashed == 2 {
+            for path in &paths {
+                fs::write(path, b"changed").unwrap();
+            }
+            cancel.store(true, Ordering::Relaxed);
+        }
+    })
+    .unwrap();
+    assert!(report.stopped);
+    assert!(report.skipped >= 2);
+    assert!(report.groups.is_empty());
+    assert_eq!(report.checked, 0);
 }

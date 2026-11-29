@@ -76,9 +76,11 @@ pub struct Group {
 pub struct Report {
     pub groups: Vec<Group>,
     pub scanned: usize,
+    pub checked: usize,
     pub skipped: usize,
     pub issues: Vec<(PathBuf, String)>,
     pub truncated: bool,
+    pub stopped: bool,
 }
 impl Report {
     fn issue(&mut self, path: &Path, detail: impl ToString) {
@@ -146,6 +148,7 @@ fn file_digest(
     progress: &mut Progress,
     update: &mut impl FnMut(Progress),
 ) -> io::Result<[u8; 32]> {
+    checkpoint(cancel)?;
     // macOS O_NOFOLLOW | O_NONBLOCK: a replacement symlink or FIFO is never read.
     let mut file = OpenOptions::new()
         .read(true)
@@ -193,7 +196,12 @@ fn scan_limit(
     update: &mut impl FnMut(Progress),
     limit: usize,
 ) -> io::Result<Report> {
-    checkpoint(cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Report {
+            stopped: true,
+            ..Default::default()
+        });
+    }
     let root = fs::canonicalize(root)?;
     let meta = fs::symlink_metadata(&root)?;
     if !meta.is_dir() {
@@ -213,7 +221,10 @@ fn scan_limit(
     let hash = options.mode != Mode::Name;
     let mut stack = vec![0];
     'inventory: while let Some(index) = stack.pop() {
-        checkpoint(cancel)?;
+        if cancel.load(Ordering::Relaxed) {
+            report.stopped = true;
+            break;
+        }
         if nodes[index].depth > 0 && !options.recursive && !(hash && options.scope != Scope::Files)
         {
             continue;
@@ -245,7 +256,11 @@ fn scan_limit(
         };
         nodes[index].complete = true;
         for entry in entries {
-            checkpoint(cancel)?;
+            if cancel.load(Ordering::Relaxed) {
+                report.stopped = true;
+                nodes[index].complete = false;
+                break 'inventory;
+            }
             if nodes.len() - 1 >= limit {
                 report.truncated = true;
                 nodes[index].complete = false;
@@ -301,8 +316,11 @@ fn scan_limit(
         }
     }
     report.scanned = progress.visited;
-    for index in (1..nodes.len()).rev() {
-        checkpoint(cancel)?;
+    'hash: for index in (1..nodes.len()).rev() {
+        if cancel.load(Ordering::Relaxed) {
+            report.stopped = true;
+            break;
+        }
         if !hash {
             continue;
         }
@@ -329,6 +347,10 @@ fn scan_limit(
                 let mut h = Sha256::new();
                 h.update(b"Explorer folder v1\0");
                 for child in children {
+                    if cancel.load(Ordering::Relaxed) {
+                        report.stopped = true;
+                        break 'hash;
+                    }
                     let child = &nodes[child];
                     let name = child.path.file_name().unwrap().as_bytes();
                     h.update(&[match child.kind {
@@ -349,14 +371,19 @@ fn scan_limit(
                 progress.hashed += 1;
                 update(progress);
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted && cancel.load(Ordering::Relaxed) =>
+            {
+                report.stopped = true;
+                break;
+            }
             Err(error) => report.issue(&nodes[index].path, error),
         }
     }
-    // Recheck the complete snapshot; exclude changed items and all ancestor folders.
+    // Finalize only completed checks after Stop. Never hash another file, but
+    // recheck completed results so changed files cannot enter partial groups.
     for index in (1..nodes.len()).rev() {
-        checkpoint(cancel)?;
-        if hash {
+        if hash && nodes[index].digest.is_some() {
             match fs::symlink_metadata(&nodes[index].path) {
                 Ok(meta) if unchanged(&nodes[index].meta, &meta) => {}
                 _ => {
@@ -377,13 +404,13 @@ fn scan_limit(
     type Key = (bool, Option<OsString>, Option<[u8; 32]>);
     let mut groups: BTreeMap<Key, Vec<PathBuf>> = BTreeMap::new();
     for node in nodes.into_iter().skip(1) {
-        checkpoint(cancel)?;
         if !options.scope.accepts(node.kind)
             || (!options.recursive && node.depth != 1)
             || (hash && node.digest.is_none())
         {
             continue;
         }
+        report.checked += 1;
         let name =
             (options.mode != Mode::Checksum).then(|| node.path.file_name().unwrap().to_owned());
         let digest = hash.then_some(node.digest).flatten();
@@ -404,8 +431,8 @@ fn scan_limit(
             paths,
         });
     }
-    checkpoint(cancel)?;
     update(progress);
+    report.stopped |= cancel.load(Ordering::Relaxed);
     Ok(report)
 }
 #[cfg(test)]

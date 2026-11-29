@@ -5,6 +5,9 @@
 #import <CoreMedia/CoreMedia.h>
 #include <math.h>
 #include <string.h>
+extern void *explorer_media_convert_start(const char *path,int kind,char **error);
+extern int explorer_media_convert_poll(void *job,char **output);
+extern void explorer_media_convert_drop(void *job);
 
 static NSMutableSet *EGViewers;
 static size_t EGMainWindowCount;
@@ -12,7 +15,7 @@ void explorer_set_main_window_count(size_t count) { EGMainWindowCount=count; }
 static void *EGPlayerStatus = &EGPlayerStatus;
 static NSURL *EGFileURL(const char *path) {
     NSString *name=[[NSFileManager defaultManager] stringWithFileSystemRepresentation:path length:strlen(path)];
-    return [[NSURL fileURLWithPath:name] URLByResolvingSymlinksInPath];
+    return [[NSURL fileURLWithPath:name] URLByStandardizingPath];
 }
 static NSImage *EGLoadImage(NSURL *url,NSString **error) {
     NSImage *image=[[NSImage alloc] initWithContentsOfURL:url];
@@ -30,6 +33,7 @@ size_t explorer_probe_media(const char *path,int kind,char **error) {
     @autoreleasepool {
         NSString *failure=nil;NSURL *url=EGFileURL(path);size_t result=0;
         if(kind==1){result=EGLoadImage(url,&failure)?1:0;}
+        else if(kind==2||kind==4){AVURLAsset *asset=[AVURLAsset URLAssetWithURL:url options:nil];result=[asset tracksWithMediaType:kind==2?AVMediaTypeVideo:AVMediaTypeAudio].count;}
         else if(kind==3){PDFDocument *pdf=EGLoadPDF(url,&failure);result=pdf.isLocked?1:pdf.pageCount;}
         else{failure=@"Unsupported probe kind";}
         if(!result)*error=strdup((failure?:@"No readable content").UTF8String);
@@ -69,8 +73,15 @@ size_t explorer_probe_media(const char *path,int kind,char **error) {
 @property NSTextField *info;
 @property NSScrollView *imageScroll;
 @property NSImageView *imageView;
-@property NSArray<NSURL*> *images;
-@property NSUInteger imageIndex;
+@property NSArray<NSURL*> *files;
+@property NSArray<NSNumber*> *kinds;
+@property NSUInteger mediaIndex;
+@property void *conversion;
+@property NSTimer *conversionTimer;
+@property NSButton *conversionCancel;
+@property BOOL preparing;
+@property BOOL fallbackTried;
+@property NSString *loadError;
 @property NSButton *previousButton;
 @property NSButton *nextButton;
 @property BOOL autoFit;
@@ -84,7 +95,7 @@ size_t explorer_probe_media(const char *path,int kind,char **error) {
 @property NSTextField *pageField;
 @property NSTextField *pageTotal;
 @property NSSearchField *searchField;
-- (instancetype)initWithURL:(NSURL*)url kind:(NSInteger)kind error:(NSString**)error;
+- (instancetype)initWithURLs:(NSArray<NSURL*>*)urls kinds:(NSArray<NSNumber*>*)kinds index:(NSUInteger)index error:(NSString**)error;
 - (void)updateInfo;
 @end
 
@@ -105,13 +116,12 @@ size_t explorer_probe_media(const char *path,int kind,char **error) {
         [view.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
         [view.trailingAnchor constraintEqualToAnchor:root.trailingAnchor]]];
 }
-- (instancetype)initWithURL:(NSURL*)url kind:(NSInteger)kind error:(NSString**)error {
-    NSImage *image=nil;PDFDocument *pdf=nil;
-    if(kind==1){image=EGLoadImage(url,error);if(!image)return nil;}
-    if(kind==3){pdf=EGLoadPDF(url,error);if(!pdf)return nil;}
+- (instancetype)initWithURLs:(NSArray<NSURL*>*)urls kinds:(NSArray<NSNumber*>*)kinds index:(NSUInteger)index error:(NSString**)error {
+    NSURL *url=urls[index];NSInteger kind=kinds[index].integerValue;
+    if(kind==3&&!EGLoadPDF(url,error))return nil;
     NSWindow *window=[[EGMediaWindow alloc]initWithContentRect:NSMakeRect(0,0,1100,780) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
     self=[super initWithWindow:window];if(!self)return nil;
-    self.url=url;self.kind=kind;window.delegate=self;window.releasedWhenClosed=NO;window.contentMinSize=NSMakeSize(900,480);
+    self.files=urls;self.kinds=kinds;self.mediaIndex=index;self.url=url;self.kind=kind;window.delegate=self;window.releasedWhenClosed=NO;window.contentMinSize=NSMakeSize(900,480);
     window.collectionBehavior=NSWindowCollectionBehaviorFullScreenPrimary;window.representedURL=url;
     window.title=[NSString stringWithFormat:@"%@ — %@",url.lastPathComponent,kind==1?@"Images":kind==2?@"Video player":@"PDF viewer"];
     NSView *root=window.contentView;
@@ -121,22 +131,31 @@ size_t explorer_probe_media(const char *path,int kind,char **error) {
     [NSLayoutConstraint activateConstraints:@[
         [self.bar.topAnchor constraintEqualToAnchor:root.topAnchor], [self.bar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor], [self.bar.trailingAnchor constraintEqualToAnchor:root.trailingAnchor], [self.bar.heightAnchor constraintEqualToConstant:46],
         [self.info.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:12], [self.info.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-12], [self.info.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-6], [self.info.heightAnchor constraintEqualToConstant:18]]];
+    [self configureContent];[window center];return self;
+}
+- (void)configureContent {
+    NSInteger kind=self.kind;NSURL *url=self.url;NSString *error=nil;
+    NSImage *image=kind==1?EGLoadImage(url,&error):nil;
+    PDFDocument *pdf=kind==3?EGLoadPDF(url,&error):nil;
+    self.loadError=error;self.fallbackTried=NO;self.videoErrorShown=NO;
+    self.window.representedURL=url;
+    self.window.title=[NSString stringWithFormat:@"%@ — %@",url.lastPathComponent,kind==1?@"Images":kind==2?@"Video player":kind==4?@"Audio player":@"PDF viewer"];
+    if(kind!=3){
+        self.previousButton=[self button:@"Previous" action:@selector(previousMedia:)];self.previousButton.keyEquivalent=@"\uF702";self.previousButton.keyEquivalentModifierMask=kind==1?0:NSEventModifierFlagOption;
+        self.nextButton=[self button:@"Next" action:@selector(nextMedia:)];self.nextButton.keyEquivalent=@"\uF703";self.nextButton.keyEquivalentModifierMask=kind==1?0:NSEventModifierFlagOption;
+    }
     if(kind==1){
-        self.previousButton=[self button:@"Previous" action:@selector(previousImage:)];self.previousButton.keyEquivalent=@"\uF702";self.previousButton.keyEquivalentModifierMask=0;
-        self.nextButton=[self button:@"Next" action:@selector(nextImage:)];self.nextButton.keyEquivalent=@"\uF703";self.nextButton.keyEquivalentModifierMask=0;
         [self addZoomButtons];
         self.imageScroll=[[NSScrollView alloc]init];self.imageScroll.contentView=[[EGCenteringClipView alloc]init];self.imageScroll.hasHorizontalScroller=YES;self.imageScroll.hasVerticalScroller=YES;self.imageScroll.autohidesScrollers=YES;self.imageScroll.allowsMagnification=YES;self.imageScroll.minMagnification=0.02;self.imageScroll.maxMagnification=32;self.imageScroll.backgroundColor=NSColor.controlBackgroundColor;
         self.imageView=[[NSImageView alloc]initWithFrame:NSMakeRect(0,0,image.size.width,image.size.height)];self.imageView.image=image;self.imageView.imageScaling=NSImageScaleNone;self.imageView.animates=YES;self.imageView.allowsCutCopyPaste=YES;self.imageScroll.documentView=self.imageView;[self mount:self.imageScroll];
-        [self buildImageList];self.autoFit=YES;
+        self.autoFit=YES;
         [[NSNotificationCenter defaultCenter]addObserver:self selector:@selector(imageZoomChanged:) name:NSScrollViewDidEndLiveMagnifyNotification object:self.imageScroll];
-    }else if(kind==2){
+    }else if(kind==2||kind==4){
         NSButton *play=[self button:@"Play / Pause" action:@selector(playPause:)];play.keyEquivalent=@" ";play.keyEquivalentModifierMask=0;
         [self button:@"−10 s" action:@selector(backward:)];[self button:@"+10 s" action:@selector(forward:)];
         self.loopButton=[NSButton checkboxWithTitle:@"Loop" target:self action:nil];[self.bar addArrangedSubview:self.loopButton];
         self.videoView=[[AVPlayerView alloc]init];self.videoView.controlsStyle=AVPlayerViewControlsStyleInline;self.videoView.showsFullScreenToggleButton=YES;self.videoView.showsFrameSteppingButtons=YES;self.videoView.videoGravity=AVLayerVideoGravityResizeAspect;
-        self.observedItem=[AVPlayerItem playerItemWithURL:url];self.player=[AVPlayer playerWithPlayerItem:self.observedItem];self.videoView.player=self.player;[self mount:self.videoView];
-        self.observing=YES;[self.observedItem addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionInitial|NSKeyValueObservingOptionNew context:EGPlayerStatus];
-        [[NSNotificationCenter defaultCenter]addObserver:self selector:@selector(playbackEnded:) name:AVPlayerItemDidPlayToEndTimeNotification object:self.observedItem];
+        [self mount:self.videoView];[self playURL:url];
     }else{
         self.previousButton=[self button:@"Previous" action:@selector(previousPage:)];self.nextButton=[self button:@"Next" action:@selector(nextPage:)];
         self.pageField=[[NSTextField alloc]init];self.pageField.alignment=NSTextAlignmentCenter;self.pageField.target=self;self.pageField.action=@selector(pageEntered:);[self.pageField.widthAnchor constraintEqualToConstant:42].active=YES;[self.bar addArrangedSubview:self.pageField];
@@ -149,7 +168,9 @@ size_t explorer_probe_media(const char *path,int kind,char **error) {
         [[NSNotificationCenter defaultCenter]addObserver:self selector:@selector(pdfChanged:) name:PDFViewScaleChangedNotification object:self.pdfView];
     }
     [self spacer];[self button:@"Open externally" action:@selector(openExternally:)];[self button:@"Reveal" action:@selector(reveal:)];
-    [window center];[window.contentView layoutSubtreeIfNeeded];if(kind==1)[self fit:nil];[self updateInfo];return self;
+    if(kind!=3){self.conversionCancel=[self button:@"Cancel preparation" action:@selector(cancelPreparation:)];self.conversionCancel.hidden=YES;}
+    [self.window.contentView layoutSubtreeIfNeeded];if(kind==1)[self fit:nil];[self updateInfo];
+    if(kind==1&&!image)[self startConversion];
 }
 - (void)addZoomButtons {
     NSButton *out=[self button:@"−" action:@selector(zoomOut:)];out.keyEquivalent=@"-";out.keyEquivalentModifierMask=NSEventModifierFlagCommand;
@@ -157,23 +178,62 @@ size_t explorer_probe_media(const char *path,int kind,char **error) {
     NSButton *fit=[self button:@"Fit" action:@selector(fit:)];fit.keyEquivalent=@"0";fit.keyEquivalentModifierMask=NSEventModifierFlagCommand;
     NSButton *actual=[self button:@"100%" action:@selector(actualSize:)];actual.keyEquivalent=@"1";actual.keyEquivalentModifierMask=NSEventModifierFlagCommand;
 }
-- (void)buildImageList {
-    NSSet *types=[NSSet setWithArray:@[@"png",@"jpg",@"jpeg",@"gif",@"bmp",@"tif",@"tiff",@"heic",@"heif",@"webp",@"ico",@"icns",@"svg"]];
-    NSArray *files=[[NSFileManager defaultManager]contentsOfDirectoryAtURL:self.url.URLByDeletingLastPathComponent includingPropertiesForKeys:@[NSURLIsDirectoryKey] options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
-    NSMutableArray *images=[NSMutableArray array];
-    for(NSURL *file in files){NSNumber *directory=nil;[file getResourceValue:&directory forKey:NSURLIsDirectoryKey error:nil];if(!directory.boolValue&&[types containsObject:file.pathExtension.lowercaseString])[images addObject:file];}
-    if(![images containsObject:self.url])[images addObject:self.url];
-    [images sortUsingComparator:^NSComparisonResult(NSURL *a,NSURL *b){return [a.lastPathComponent localizedStandardCompare:b.lastPathComponent];}];
-    self.images=images;self.imageIndex=[images indexOfObject:self.url];
+- (void)stopContent {
+    [self.player pause];self.videoView.player=nil;
+    if(self.observing){[self.observedItem removeObserver:self forKeyPath:@"status" context:EGPlayerStatus];self.observing=NO;}
+    [[NSNotificationCenter defaultCenter]removeObserver:self];
+    [self.player replaceCurrentItemWithPlayerItem:nil];self.observedItem=nil;self.player=nil;
+    [self.imageScroll removeFromSuperview];[self.videoView removeFromSuperview];[self.pdfView removeFromSuperview];
+    self.pdfView.document=nil;self.imageView.image=nil;
+    self.imageScroll=nil;self.imageView=nil;self.videoView=nil;self.pdfView=nil;
+    [self.conversionTimer invalidate];self.conversionTimer=nil;
+    if(self.conversion){explorer_media_convert_drop(self.conversion);self.conversion=NULL;}
+    self.preparing=NO;
 }
-- (void)showImageAt:(NSUInteger)index {
-    if(index>=self.images.count)return;NSString *error=nil;NSImage *image=EGLoadImage(self.images[index],&error);
-    self.imageIndex=index;self.url=self.images[index];self.window.representedURL=self.url;self.window.title=[self.url.lastPathComponent stringByAppendingString:@" — Images"];
-    if(!image){self.imageView.image=nil;[self updateInfo];self.info.stringValue=error;return;}
-    self.imageView.image=image;self.imageView.frame=NSMakeRect(0,0,image.size.width,image.size.height);if(self.autoFit)[self fit:nil];[self updateInfo];
+- (void)showMediaAt:(NSUInteger)index {
+    if(index>=self.files.count||index==self.mediaIndex)return;
+    [self stopContent];
+    for(NSView *view in self.bar.arrangedSubviews.copy){[self.bar removeArrangedSubview:view];[view removeFromSuperview];}
+    self.mediaIndex=index;self.url=self.files[index];self.kind=self.kinds[index].integerValue;
+    [self configureContent];
 }
-- (void)previousImage:(id)sender {if(self.imageIndex>0)[self showImageAt:self.imageIndex-1];}
-- (void)nextImage:(id)sender {if(self.imageIndex+1<self.images.count)[self showImageAt:self.imageIndex+1];}
+- (void)previousMedia:(id)sender {if(self.mediaIndex>0)[self showMediaAt:self.mediaIndex-1];}
+- (void)nextMedia:(id)sender {if(self.mediaIndex+1<self.files.count)[self showMediaAt:self.mediaIndex+1];}
+- (void)playURL:(NSURL*)url {
+    [self.player pause];
+    if(self.observing){[self.observedItem removeObserver:self forKeyPath:@"status" context:EGPlayerStatus];self.observing=NO;}
+    if(self.observedItem)[[NSNotificationCenter defaultCenter]removeObserver:self name:AVPlayerItemDidPlayToEndTimeNotification object:self.observedItem];
+    self.observedItem=[AVPlayerItem playerItemWithURL:url];
+    if(!self.player)self.player=[[AVPlayer alloc]init];
+    [self.player replaceCurrentItemWithPlayerItem:self.observedItem];self.videoView.player=self.player;
+    self.observing=YES;[self.observedItem addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionInitial|NSKeyValueObservingOptionNew context:EGPlayerStatus];
+    [[NSNotificationCenter defaultCenter]addObserver:self selector:@selector(playbackEnded:) name:AVPlayerItemDidPlayToEndTimeNotification object:self.observedItem];
+}
+- (void)cancelPreparation:(id)sender {
+    [self.conversionTimer invalidate];self.conversionTimer=nil;
+    if(self.conversion){explorer_media_convert_drop(self.conversion);self.conversion=NULL;}
+    self.preparing=NO;self.conversionCancel.hidden=YES;
+    self.loadError=@"Preparation cancelled. Choose another file or Open externally.";[self updateInfo];
+}
+- (void)startConversion {
+    if(self.fallbackTried)return;self.fallbackTried=YES;[self.player pause];
+    char *error=NULL;self.conversion=explorer_media_convert_start(self.url.fileSystemRepresentation,(int)self.kind,&error);
+    if(!self.conversion){self.loadError=error?[NSString stringWithUTF8String:error]:@"This file cannot be decoded.";free(error);[self updateInfo];return;}
+    self.preparing=YES;self.loadError=nil;self.conversionCancel.hidden=NO;[self updateInfo];
+    __weak EGMediaController *weakSelf=self;
+    self.conversionTimer=[NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer){
+        EGMediaController *controller=weakSelf;if(!controller){[timer invalidate];return;}
+        char *output=NULL;int result=explorer_media_convert_poll(controller.conversion,&output);if(result==0)return;
+        [timer invalidate];controller.conversionTimer=nil;controller.preparing=NO;controller.conversionCancel.hidden=YES;
+        if(result<0){controller.loadError=output?[NSString stringWithUTF8String:output]:@"FFmpeg could not decode this file.";}
+        else {
+            NSURL *prepared=EGFileURL(output);
+            if(controller.kind==1){NSString *failure=nil;NSImage *image=EGLoadImage(prepared,&failure);controller.loadError=failure;controller.imageView.image=image;controller.imageView.frame=NSMakeRect(0,0,image.size.width,image.size.height);[controller fit:nil];}
+            else{controller.loadError=nil;[controller playURL:prepared];}
+        }
+        free(output);[controller updateInfo];
+    }];
+}
 - (void)setImageZoom:(CGFloat)zoom {
     self.autoFit=NO;zoom=MAX(self.imageScroll.minMagnification,MIN(self.imageScroll.maxMagnification,zoom));
     [self.imageScroll setMagnification:zoom centeredAtPoint:NSMakePoint(NSMidX(self.imageView.bounds),NSMidY(self.imageView.bounds))];[self updateInfo];
@@ -213,6 +273,7 @@ size_t explorer_probe_media(const char *path,int kind,char **error) {
     }];
 }
 - (void)playPause:(id)sender {
+    if(self.preparing)return;
     if(self.player.rate>0){[self.player pause];return;}
     double current=CMTimeGetSeconds(self.player.currentTime);double duration=CMTimeGetSeconds(self.player.currentItem.duration);
     if(isfinite(current)&&isfinite(duration)&&duration>0&&current>=duration-0.1){
@@ -232,27 +293,29 @@ size_t explorer_probe_media(const char *path,int kind,char **error) {
 - (void)observeValueForKeyPath:(NSString*)keyPath ofObject:(id)object change:(NSDictionary*)change context:(void*)context {
     if(context!=EGPlayerStatus){[super observeValueForKeyPath:keyPath ofObject:object change:change context:context];return;}
     __weak EGMediaController *weakSelf=self;
+    AVPlayerItem *item=object;
     dispatch_async(dispatch_get_main_queue(),^{
-        EGMediaController *controller=weakSelf;if(!controller||!controller.observing)return;
+        EGMediaController *controller=weakSelf;if(!controller||!controller.observing||controller.observedItem!=item)return;
         [controller updateInfo];
         if(controller.observedItem.status==AVPlayerItemStatusReadyToPlay&&controller.window.isVisible)[controller.player play];
-        else if(controller.observedItem.status==AVPlayerItemStatusFailed&&!controller.videoErrorShown){
-            controller.videoErrorShown=YES;NSAlert *alert=[[NSAlert alloc]init];alert.messageText=@"Video could not be played";alert.informativeText=controller.observedItem.error.localizedDescription?:@"This format or codec is not supported by macOS.";[alert addButtonWithTitle:@"OK"];[alert addButtonWithTitle:@"Open externally"];
-            if(controller.window.isVisible)[alert beginSheetModalForWindow:controller.window completionHandler:^(NSModalResponse response){if(response==NSAlertSecondButtonReturn)[controller openExternally:nil];}];
+        else if(controller.observedItem.status==AVPlayerItemStatusFailed){
+            if(!controller.fallbackTried)[controller startConversion];
+            else{controller.loadError=controller.observedItem.error.localizedDescription?:@"This format or codec is not supported.";[controller updateInfo];}
         }
     });
 }
 - (void)updateInfo {
-    if(self.kind==1){NSSize dimensions=self.imageView.image.size;self.info.stringValue=[NSString stringWithFormat:@"%.0f × %.0f pixels   ·   %.0f%%   ·   %lu of %lu",dimensions.width,dimensions.height,self.imageScroll.magnification*MAX(1.,self.window.backingScaleFactor)*100,(unsigned long)self.imageIndex+1,(unsigned long)self.images.count];self.previousButton.enabled=self.imageIndex>0;self.nextButton.enabled=self.imageIndex+1<self.images.count;}
-    else if(self.kind==2){self.info.stringValue=self.observedItem.status==AVPlayerItemStatusFailed?(self.observedItem.error.localizedDescription?:@"Playback failed"):self.observedItem.status==AVPlayerItemStatusUnknown?@"Loading video…":@"Space: play/pause   ·   Native playback controls: seek, volume, frame stepping and full screen";}
+    if(self.kind!=3){self.previousButton.enabled=self.mediaIndex>0;self.nextButton.enabled=self.mediaIndex+1<self.files.count;}
+    if(self.preparing){self.info.stringValue=@"Preparing a compatible copy with FFmpeg… You can cancel or choose another file.";return;}
+    if(self.loadError.length){self.info.stringValue=[NSString stringWithFormat:@"%lu of %lu · %@",(unsigned long)self.mediaIndex+1,(unsigned long)self.files.count,self.loadError];return;}
+    if(self.kind==1){NSSize dimensions=self.imageView.image.size;self.info.stringValue=[NSString stringWithFormat:@"%.0f × %.0f pixels   ·   %.0f%%   ·   %lu of %lu",dimensions.width,dimensions.height,self.imageScroll.magnification*MAX(1.,self.window.backingScaleFactor)*100,(unsigned long)self.mediaIndex+1,(unsigned long)self.files.count];self.previousButton.enabled=self.mediaIndex>0;self.nextButton.enabled=self.mediaIndex+1<self.files.count;}
+    else if(self.kind==2||self.kind==4){self.info.stringValue=[NSString stringWithFormat:@"%lu of %lu · %@",(unsigned long)self.mediaIndex+1,(unsigned long)self.files.count,self.observedItem.status==AVPlayerItemStatusFailed?(self.observedItem.error.localizedDescription?:@"Playback failed"):self.observedItem.status==AVPlayerItemStatusUnknown?@"Loading media…":@"Space: play/pause · Option ←/→: previous/next file · Playback controls: seek, volume and full screen"];}
     else{PDFDocument *document=self.pdfView.document;NSUInteger index=self.pdfView.currentPage?[document indexForPage:self.pdfView.currentPage]:NSNotFound;self.pageField.stringValue=index==NSNotFound?@"":[NSString stringWithFormat:@"%lu",(unsigned long)index+1];self.pageTotal.stringValue=[NSString stringWithFormat:@"of %lu",(unsigned long)document.pageCount];self.previousButton.enabled=self.pdfView.canGoToPreviousPage;self.nextButton.enabled=self.pdfView.canGoToNextPage;self.info.stringValue=document.isLocked?@"Password-protected PDF. Click Unlock to enter its password.":[NSString stringWithFormat:@"%lu pages   ·   %.0f%%   ·   Select text to copy",(unsigned long)document.pageCount,self.pdfView.scaleFactor*100];}
 }
 - (void)openExternally:(id)sender {[[NSWorkspace sharedWorkspace]openURL:self.url];}
 - (void)reveal:(id)sender {[[NSWorkspace sharedWorkspace]activateFileViewerSelectingURLs:@[self.url]];}
 - (void)windowWillClose:(NSNotification*)note {
-    [self.player pause];self.videoView.player=nil;
-    if(self.observing){[self.observedItem removeObserver:self forKeyPath:@"status" context:EGPlayerStatus];self.observing=NO;}
-    [[NSNotificationCenter defaultCenter]removeObserver:self];self.pdfView.document=nil;self.imageView.image=nil;
+    [self stopContent];
     dispatch_async(dispatch_get_main_queue(),^{
         [EGViewers removeObject:self];
         if(EGViewers.count==0&&EGMainWindowCount==0)[NSApp terminate:nil];
@@ -260,15 +323,18 @@ size_t explorer_probe_media(const char *path,int kind,char **error) {
 }
 @end
 
+void explorer_stop_media(void) { for(EGMediaController *viewer in EGViewers.copy)[viewer stopContent]; }
 size_t explorer_viewer_count(void) {return EGViewers.count;}
-int explorer_open_media(const char *path,int kind,char **error) {
+int explorer_open_media(const char *const *paths,const int *kinds,size_t count,size_t index,char **error) {
     @autoreleasepool { @try {
         if(![NSThread isMainThread]){*error=strdup("Media windows must be opened on the main thread.");return 0;}
-        if(kind<1||kind>3){*error=strdup("Unsupported viewer kind.");return 0;}
-        NSURL *url=EGFileURL(path);
+        if(!paths||!kinds||count==0||index>=count){*error=strdup("Invalid media list.");return 0;}
+        NSMutableArray *urls=[NSMutableArray arrayWithCapacity:count];NSMutableArray *types=[NSMutableArray arrayWithCapacity:count];
+        for(size_t i=0;i<count;i++){if(!paths[i]||kinds[i]<1||kinds[i]>4){*error=strdup("Unsupported viewer kind.");return 0;}[urls addObject:EGFileURL(paths[i])];[types addObject:@(kinds[i])];}
+        NSURL *url=urls[index];NSInteger kind=kinds[index];
         if(!EGViewers)EGViewers=[NSMutableSet set];
-        for(EGMediaController *existing in EGViewers)if(existing.kind==kind&&[existing.url isEqual:url]){[existing.window deminiaturize:nil];[existing.window makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];return 1;}
-        NSString *failure=nil;EGMediaController *viewer=[[EGMediaController alloc]initWithURL:url kind:kind error:&failure];
+        for(EGMediaController *existing in EGViewers)if(existing.kind==kind&&[existing.url isEqual:url]){existing.files=urls;existing.kinds=types;existing.mediaIndex=index;[existing updateInfo];[existing.window deminiaturize:nil];[existing.window makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];return 1;}
+        NSString *failure=nil;EGMediaController *viewer=[[EGMediaController alloc]initWithURLs:urls kinds:types index:index error:&failure];
         if(!viewer){*error=strdup((failure?:@"Could not create the media viewer.").UTF8String);return 0;}
         [EGViewers addObject:viewer];[viewer showWindow:nil];[viewer.window makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];return 1;
     } @catch(NSException *exception){*error=strdup((exception.reason?:@"Media viewer error").UTF8String);return 0;} }

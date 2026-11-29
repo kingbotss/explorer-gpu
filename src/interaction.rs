@@ -172,6 +172,68 @@ impl RowClicks {
     }
 }
 
+/// Finder-style name selection without changing the folder's search filter.
+#[derive(Default)]
+pub struct TypeAhead {
+    prefix: String,
+    last: Option<Instant>,
+}
+impl TypeAhead {
+    const INTERVAL: Duration = Duration::from_secs(1);
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+    pub fn clear(&mut self) {
+        self.prefix.clear();
+        self.last = None;
+    }
+    pub fn expire(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) >= Self::INTERVAL)
+        {
+            self.clear();
+            true
+        } else {
+            false
+        }
+    }
+    pub fn search(
+        &mut self,
+        text: &str,
+        names: &[&str],
+        current: Option<usize>,
+        now: Instant,
+    ) -> Option<usize> {
+        if names.is_empty()
+            || text.chars().count() != 1
+            || text.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return None;
+        }
+        let key = text.to_lowercase();
+        let continuing = self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < Self::INTERVAL);
+        let extend = continuing && self.prefix != key;
+        if extend {
+            self.prefix.push_str(&key);
+        } else {
+            self.prefix = key;
+        }
+        self.last = Some(now);
+        let current = current.filter(|&i| i < names.len());
+        let start = if extend {
+            current.unwrap_or(0)
+        } else {
+            current.map_or(0, |i| (i + 1) % names.len())
+        };
+        (start..names.len())
+            .chain(0..start)
+            .find(|&i| names[i].to_lowercase().starts_with(&self.prefix))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,5 +381,61 @@ mod tests {
         clicks.complete(1, path(), now, 1);
         clicks.release();
         assert!(clicks.complete(1, path(), now + Duration::from_millis(700), 1));
+    }
+}
+
+#[cfg(test)]
+mod type_ahead_tests {
+    use super::*;
+    #[test]
+    fn letters_refine_names_and_repeated_letters_cycle_with_wraparound() {
+        let names = ["Alpha", "Apple", "banana", "bravo"];
+        let now = Instant::now();
+        let mut typing = TypeAhead::default();
+        assert_eq!(typing.search("a", &names, None, now), Some(0));
+        assert_eq!(
+            typing.search("p", &names, Some(0), now + Duration::from_millis(100)),
+            Some(1)
+        );
+        let later = now + Duration::from_secs(2);
+        assert_eq!(typing.search("b", &names, Some(1), later), Some(2));
+        assert_eq!(
+            typing.search("b", &names, Some(2), later + Duration::from_millis(100)),
+            Some(3)
+        );
+        assert_eq!(
+            typing.search("B", &names, Some(3), later + Duration::from_millis(200)),
+            Some(2)
+        );
+    }
+    #[test]
+    fn timeout_resets_prefix_and_unmatched_text_keeps_selection_unchanged() {
+        let names = ["Alpha", "Beta"];
+        let now = Instant::now();
+        let mut typing = TypeAhead::default();
+        assert_eq!(typing.search("a", &names, None, now), Some(0));
+        assert_eq!(
+            typing.search("z", &names, Some(0), now + Duration::from_millis(100)),
+            None
+        );
+        assert_eq!(typing.prefix(), "az");
+        assert_eq!(
+            typing.search("b", &names, Some(0), now + Duration::from_secs(2)),
+            Some(1)
+        );
+        assert!(typing.expire(now + Duration::from_secs(3)));
+        assert!(typing.prefix().is_empty());
+        assert_eq!(typing.search("enter", &names, Some(1), now), None);
+        assert!(typing.prefix().is_empty());
+    }
+    #[test]
+    fn unicode_letters_are_case_insensitive_and_clear_starts_a_new_sequence() {
+        let names = ["beta", "Γamma", "γ-ray"];
+        let now = Instant::now();
+        let mut typing = TypeAhead::default();
+        assert_eq!(typing.search("Γ", &names, None, now), Some(1));
+        assert_eq!(typing.search("γ", &names, Some(1), now), Some(2));
+        typing.clear();
+        assert_eq!(typing.search("b", &names, Some(2), now), Some(0));
     }
 }

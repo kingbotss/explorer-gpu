@@ -125,6 +125,7 @@ fn batch_preview_preserves_extensions_numbers_and_unicode() {
         find: "image-".into(),
         replacement: String::new(),
         start: 7,
+        scope: batch::MatchScope::First,
     };
     let plan = batch::plan(&paths, &rules).unwrap();
     assert_eq!(plan[0].to, f.path("旅行 one 007.JPG"));
@@ -252,6 +253,16 @@ fn folder_layouts_roundtrip_and_validate_column_widths() {
             descending: true,
             grid: true,
             columns: [300, 180, 110, 90],
+            presentation: crate::views::Presentation {
+                view: crate::views::View::LargeIcons,
+                group: crate::views::Group::Kind,
+                order: vec![
+                    crate::views::Column::Name,
+                    crate::views::Column::Created,
+                    crate::views::Column::Size,
+                ],
+                ..Default::default()
+            },
         }],
         ..Default::default()
     };
@@ -388,4 +399,16 @@ fn recovery_listing_does_not_hide_snapshots_behind_incomplete_stage_folders() {
     }
     store.save(&document.snapshot()).unwrap();
     assert_eq!(store.list().unwrap().len(), 1);
+}
+#[test]
+fn content_search_records_one_based_line_and_column_for_editor_jump() {
+    let f = Fixture::new();
+    f.write(
+        "notes.txt",
+        b"first line\nsecond line with Invoice Paid here\nthird",
+    );
+    let query = Query::parse("content:\"invoice paid\" ext:txt").unwrap();
+    let listing = crate::search::search(&f.0, &query, false, &AtomicBool::new(false)).unwrap();
+    assert_eq!(listing.entries.len(), 1);
+    assert_eq!(listing.entries[0].content_match, Some((2, 18)));
 }

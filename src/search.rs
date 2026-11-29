@@ -160,6 +160,19 @@ impl Query {
                 .is_none_or(|d| e.modified < d + std::time::Duration::from_secs(86400))
     }
 }
+pub fn find_content_match(text: &str, needle_lower: &str) -> Option<(usize, usize)> {
+    if needle_lower.is_empty() {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    let byte_offset = lower.find(needle_lower)?;
+    let prefix = &lower[..byte_offset];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+    let col = prefix[line_start..].chars().count() + 1;
+    Some((line, col))
+}
+
 pub fn search(
     root: &Path,
     query: &Query,
@@ -176,7 +189,7 @@ pub fn search(
         match fs::list(&path, hidden, cancel) {
             Ok(listing) => {
                 result.skipped += listing.skipped;
-                for entry in listing.entries {
+                for mut entry in listing.entries {
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
@@ -203,8 +216,13 @@ pub fn search(
                                     .read_to_end(&mut bytes)
                             }) {
                             Ok(_) => match crate::editor::Encoding::decode(&bytes) {
-                                Ok((_, text)) if text.to_lowercase().contains(needle) => {}
-                                Ok(_) => continue,
+                                Ok((_, text)) => {
+                                    if let Some(loc) = find_content_match(&text, needle) {
+                                        entry.content_match = Some(loc);
+                                    } else {
+                                        continue;
+                                    }
+                                }
                                 Err(_) => continue,
                             },
                             Err(_) => {

@@ -6,18 +6,84 @@ use std::{
     process::{Command, Stdio},
 };
 unsafe extern "C" {
+    fn explorer_open_with_applications(path: *const c_char) -> *mut c_char;
+    fn explorer_begin_file_drag(
+        view: *mut std::ffi::c_void,
+        paths: *const *const c_char,
+        count: usize,
+    ) -> i32;
     fn explorer_free(value: *mut c_char);
     fn explorer_double_click_interval() -> f64;
     fn explorer_trash(path: *const c_char, error: *mut *mut c_char) -> *mut c_char;
     fn explorer_clipboard_write(paths: *const *const c_char, count: usize) -> i64;
     fn explorer_clipboard_read() -> *mut c_char;
     fn explorer_clipboard_version() -> i64;
-    fn explorer_open_media(path: *const c_char, kind: i32, error: *mut *mut c_char) -> i32;
+    fn explorer_open_media(
+        paths: *const *const c_char,
+        kinds: *const i32,
+        count: usize,
+        index: usize,
+        error: *mut *mut c_char,
+    ) -> i32;
+    fn strdup(value: *const c_char) -> *mut c_char;
     fn explorer_viewer_count() -> usize;
+    fn explorer_stop_media();
     fn explorer_set_main_window_count(count: usize);
     #[cfg(test)]
     #[allow(dead_code)]
     fn explorer_probe_media(path: *const c_char, kind: i32, error: *mut *mut c_char) -> usize;
+}
+#[derive(Clone, Debug)]
+pub struct Application {
+    pub path: PathBuf,
+    pub name: String,
+}
+pub fn applications_for(path: &Path) -> io::Result<Vec<Application>> {
+    let path = cpath(path)?;
+    let bytes = unsafe { take(explorer_open_with_applications(path.as_ptr())) };
+    let mut apps = Vec::new();
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        if let Some(path) = explorer::session::decode_path(line) {
+            let name = path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            apps.push(Application { path, name });
+        }
+    }
+    Ok(apps)
+}
+pub fn open_with(application: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    if !application.is_dir()
+        || !application
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("app"))
+    {
+        return Err(io::Error::other("Choose an application (.app)."));
+    }
+    let mut args = vec![
+        std::ffi::OsStr::new("-a"),
+        application.as_os_str(),
+        std::ffi::OsStr::new("--"),
+    ];
+    args.extend(paths.iter().map(|p| p.as_os_str()));
+    let result = Command::new("/usr/bin/open").args(args).output()?;
+    if result.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "Cannot open files with {}: {}",
+            application.display(),
+            String::from_utf8_lossy(&result.stderr).trim()
+        )))
+    }
+}
+/// Called only on the main thread with the NSView belonging to the GPUI window.
+pub unsafe fn begin_file_drag(view: *mut std::ffi::c_void, paths: &[PathBuf]) -> io::Result<bool> {
+    let strings: Vec<_> = paths.iter().map(|p| cpath(p)).collect::<io::Result<_>>()?;
+    let pointers: Vec<_> = strings.iter().map(|s| s.as_ptr()).collect();
+    Ok(unsafe { explorer_begin_file_drag(view, pointers.as_ptr(), pointers.len()) } != 0)
 }
 pub fn set_main_window_count(count: usize) {
     unsafe { explorer_set_main_window_count(count) }
@@ -26,9 +92,25 @@ pub fn viewer_count() -> usize {
     unsafe { explorer_viewer_count() }
 }
 pub fn open_media(path: &Path, kind: explorer::media::MediaKind) -> io::Result<()> {
-    let path = cpath(path)?;
+    let playlist = explorer::media::playlist(path, kind)?;
+    let strings: Vec<_> = playlist
+        .files
+        .iter()
+        .map(|f| cpath(&f.path))
+        .collect::<io::Result<_>>()?;
+    let paths: Vec<_> = strings.iter().map(|s| s.as_ptr()).collect();
+    let kinds: Vec<_> = playlist.files.iter().map(|f| f.kind as i32).collect();
     let mut error = std::ptr::null_mut();
-    if unsafe { explorer_open_media(path.as_ptr(), kind as i32, &mut error) } != 0 {
+    if unsafe {
+        explorer_open_media(
+            paths.as_ptr(),
+            kinds.as_ptr(),
+            paths.len(),
+            playlist.index,
+            &mut error,
+        )
+    } != 0
+    {
         Ok(())
     } else {
         Err(io::Error::other(
@@ -210,4 +292,78 @@ pub fn extract(path: &Path) -> io::Result<()> {
         "/usr/bin/open",
         &["-a".as_ref(), "Archive Utility".as_ref(), path.as_os_str()],
     )
+}
+
+// Native media controls call into the Rust worker without doing decoder work on
+// the AppKit thread. Returned strings use malloc for explorer_free/free.
+fn media_string(value: &str) -> *mut c_char {
+    CString::new(value.replace('\0', ""))
+        .map(|s| unsafe { strdup(s.as_ptr()) })
+        .unwrap_or(std::ptr::null_mut())
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn explorer_media_convert_start(
+    path: *const c_char,
+    kind: i32,
+    error: *mut *mut c_char,
+) -> *mut std::ffi::c_void {
+    if path.is_null() || error.is_null() {
+        return std::ptr::null_mut();
+    }
+    let kind = match kind {
+        1 => explorer::media::MediaKind::Image,
+        2 => explorer::media::MediaKind::Video,
+        4 => explorer::media::MediaKind::Audio,
+        _ => return std::ptr::null_mut(),
+    };
+    let path = Path::new(std::ffi::OsStr::from_bytes(unsafe {
+        CStr::from_ptr(path).to_bytes()
+    }));
+    match explorer::media::conversion::Conversion::start(path, kind) {
+        Ok(job) => Box::into_raw(Box::new(job)).cast(),
+        Err(e) => {
+            unsafe {
+                *error = media_string(&e.to_string());
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn explorer_media_convert_poll(
+    job: *mut std::ffi::c_void,
+    output: *mut *mut c_char,
+) -> i32 {
+    if job.is_null() || output.is_null() {
+        return -1;
+    }
+    let job = unsafe { &mut *job.cast::<explorer::media::conversion::Conversion>() };
+    match job.poll() {
+        None => 0,
+        Some(Ok(ready)) => {
+            unsafe {
+                *output = media_string(&ready.path.to_string_lossy());
+            }
+            1
+        }
+        Some(Err(e)) => {
+            unsafe {
+                *output = media_string(&e.to_string());
+            }
+            -1
+        }
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn explorer_media_convert_drop(job: *mut std::ffi::c_void) {
+    if !job.is_null() {
+        drop(unsafe { Box::from_raw(job.cast::<explorer::media::conversion::Conversion>()) });
+    }
+}
+
+pub fn prepare_media_quit() -> bool {
+    unsafe {
+        explorer_stop_media();
+    }
+    explorer::media::conversion::active() == 0
 }

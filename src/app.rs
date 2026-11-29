@@ -2227,7 +2227,11 @@ impl Explorer {
                     title: format!("Switch to tab: {name}"),
                     subtitle: tab.path.to_string_lossy().into_owned(),
                     shortcut: "Tab",
-                    glyph: "folder",
+                    glyph: if tab.terminal.is_some() {
+                        "terminal"
+                    } else {
+                        "folder"
+                    },
                     target: PaletteTarget::SwitchTab(idx),
                 });
             }
@@ -3313,7 +3317,11 @@ impl Explorer {
                                     this.switch_tab(index, window, cx);
                                 }
                             }))
-                            .child(item_icon("folder", 0xf4c249, 17.))
+                            .child(if t.terminal.is_some() {
+                                icon("terminal", p.text, 17.).into_any_element()
+                            } else {
+                                item_icon("folder", 0xf4c249, 17.)
+                            })
                             .child(
                                 div()
                                     .flex_1()

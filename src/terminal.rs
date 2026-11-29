@@ -1,4 +1,5 @@
 //! A bounded terminal screen. OS sessions are separate from parsing/rendering.
+mod directory;
 pub mod pty;
 use std::collections::VecDeque;
 pub const MAX_HISTORY: usize = 3000;

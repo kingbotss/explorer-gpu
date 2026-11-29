@@ -528,7 +528,7 @@ fn terminal_remains_available_for_selected_folder_and_background(cx: &mut TestAp
     });
     f.point("menu-terminal");
     f.visual
-        .read(|cx| assert_eq!(f.view.read(cx).terminal_path(), f.expected));
+        .read(|cx| assert_eq!(f.view.read(cx).terminal_path(cx), f.expected));
     f.visual.simulate_keystrokes("escape");
     let b = f.visual.debug_bounds("files-area").unwrap();
     f.visual.simulate_event(MouseDownEvent {
@@ -540,7 +540,7 @@ fn terminal_remains_available_for_selected_folder_and_background(cx: &mut TestAp
     });
     f.point("menu-terminal");
     f.visual
-        .read(|cx| assert_eq!(f.view.read(cx).terminal_path(), f.path));
+        .read(|cx| assert_eq!(f.view.read(cx).terminal_path(cx), f.path));
 }
 #[gpui::test]
 fn list_synthetic_double_click_opens(cx: &mut TestAppContext) {
@@ -2234,7 +2234,14 @@ fn embedded_terminal_quit_review_reveals_hidden_pane_and_cancel_preserves_sessio
     assert!(visual.debug_bounds("terminal-cancel-close").is_some());
     cx.update(crate::terminal_window::clear_quit_prompts);
     visual.run_until_parked();
-    assert!(visual.debug_bounds("terminal-cancel-close").is_none());
+    visual.read(|cx| {
+        assert!(
+            root.read(cx)
+                .terminal_sessions(cx)
+                .iter()
+                .all(|t| t.read(cx).can_move())
+        )
+    });
     visual.update(|window, _| window.remove_window());
 }
 
@@ -2280,4 +2287,1212 @@ fn application_quit_reviews_every_embedded_terminal_before_termination(cx: &mut 
     }
     assert_eq!(quit::terminated(), 1);
     cx.read(|cx| assert_eq!(cx.windows().len(), 1));
+}
+
+#[gpui::test]
+fn tab_shortcuts_work_from_text_inputs_and_keep_view_shortcuts(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.new_tab(f.path.clone(), window, cx);
+            v.new_tab(f.path.clone(), window, cx);
+        })
+    });
+    f.visual.simulate_keystrokes("cmd-l");
+    f.visual.simulate_keystrokes("ctrl-tab");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 0));
+    f.visual.simulate_keystrokes("ctrl-shift-tab");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 2));
+    f.visual.simulate_keystrokes("cmd-shift-[");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 1));
+    f.visual.simulate_keystrokes("cmd-shift-]");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 2));
+    f.visual.simulate_keystrokes("alt-cmd-1");
+    f.visual.simulate_keystrokes("cmd-2");
+    f.visual.read(|cx| {
+        assert_eq!(view.read(cx).active, 0);
+        assert!(view.read(cx).settings.grid);
+    });
+    f.visual.simulate_keystrokes("alt-cmd-2");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 1));
+    f.visual.simulate_keystrokes("alt-cmd-9");
+    f.visual.simulate_keystrokes("alt-cmd-8");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 2));
+    f.visual
+        .update(|window, cx| view.update(cx, |v, cx| v.perform(super::Action::Help, window, cx)));
+    f.visual.simulate_keystrokes("ctrl-tab");
+    f.visual.read(|cx| {
+        assert_eq!(view.read(cx).active, 2);
+        assert!(view.read(cx).modal.is_some());
+    });
+}
+
+fn wait_terminal_output(
+    f: &mut Fixture,
+    terminal: &Entity<crate::terminal_window::TerminalWindow>,
+    text: &str,
+) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        f.visual
+            .update(|window, cx| terminal.update(cx, |t, cx| t.test_poll(window, cx)));
+        if f.visual
+            .read(|cx| terminal.read(cx).test_text().contains(text))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "Missing {text}: {}",
+            f.visual.read(|cx| terminal.read(cx).test_text())
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+#[gpui::test]
+fn terminal_tab_shortcuts_do_not_reach_the_shell_and_sessions_have_distinct_titles(
+    cx: &mut TestAppContext,
+) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let (a,b)=f.visual.update(|window,cx|view.update(cx,|v,cx|{
+        v.perform(super::Action::BuiltinTerminal,window,cx);
+        let a=v.tab().terminal.clone().unwrap();
+        v.perform(super::Action::NewTab,window,cx);
+        let b=v.tab().terminal.clone().unwrap();
+        assert_ne!(a.read(cx).session_id(),b.read(cx).session_id());
+        assert_ne!(v.tabs[1].title(cx),v.tabs[2].title(cx));
+        assert_eq!(a.read(cx).directory(),b.read(cx).directory());
+        v.switch_tab(1,window,cx);
+        a.update(cx,|t,cx|t.test_send("printf 'READY_%s\\n' SHORTCUT; read -r value; printf 'INPUT_%s\\n' \"$value\"\r",cx));
+        (a,b)
+    }));
+    wait_terminal_output(&mut f, &a, "READY_SHORTCUT");
+    f.visual.simulate_keystrokes("ctrl-tab");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 2));
+    f.visual.simulate_keystrokes("ctrl-shift-tab");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 1));
+    f.visual.simulate_keystrokes("cmd-shift-]");
+    f.visual.simulate_keystrokes("cmd-shift-[");
+    f.visual
+        .update(|_, cx| a.update(cx, |t, cx| t.test_send("OK\r", cx)));
+    wait_terminal_output(&mut f, &a, "INPUT_OK");
+    f.visual.simulate_keystrokes("tab shift-tab");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 1));
+    f.visual.simulate_keystrokes("alt-cmd-9");
+    f.visual
+        .update(|window, cx| assert!(b.read(cx).focus_handle().is_focused(window)));
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 2));
+}
+#[gpui::test]
+fn tabs_menu_scrolls_to_overflow_tabs_and_closes_on_selection_escape_or_tools(
+    cx: &mut TestAppContext,
+) {
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let root = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            if w.split {
+                w.toggle(window, cx);
+            }
+            w.left.update(cx, |v, cx| {
+                v.tabs = (0..14)
+                    .map(|i| Tab::new(100 + i, explorer::session::home()))
+                    .collect();
+                v.active = 0;
+                v.next_tab = 114;
+                v.focus.focus(window);
+                cx.notify();
+            });
+        })
+    });
+    visual.run_until_parked();
+    let button = visual.debug_bounds("workspace-tabs").unwrap();
+    let tools = visual.debug_bounds("workspace-tools").unwrap();
+    assert!(button.left() >= tools.right());
+    visual.simulate_click(button.center(), Modifiers::none());
+    let menu = visual.debug_bounds("workspace-tabs-menu").unwrap();
+    visual.simulate_mouse_move(menu.center(), None, Modifiers::none());
+    visual.simulate_event(gpui::ScrollWheelEvent {
+        position: menu.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+        ..Default::default()
+    });
+    visual.run_until_parked();
+    visual.read(|cx| assert!(root.read(cx).tabs_scroll.offset().y < px(0.)));
+    let last = visual.debug_bounds("workspace-tab-left-113").unwrap();
+    assert!(menu.contains(&last.center()));
+    visual.simulate_click(last.center(), Modifiers::none());
+    visual.read(|cx| {
+        let w = root.read(cx);
+        assert!(!w.tabs_open);
+        assert_eq!(w.left.read(cx).active, 13);
+    });
+    visual.simulate_click(button.center(), Modifiers::none());
+    visual.simulate_keystrokes("ctrl-tab");
+    visual.read(|cx| {
+        assert!(!root.read(cx).tabs_open);
+        assert_eq!(root.read(cx).left.read(cx).active, 0);
+    });
+    visual.simulate_click(button.center(), Modifiers::none());
+    visual.simulate_keystrokes("escape");
+    visual.read(|cx| assert!(!root.read(cx).tabs_open));
+    visual.simulate_click(button.center(), Modifiers::none());
+    visual.simulate_click(tools.center(), Modifiers::none());
+    visual.read(|cx| {
+        assert!(root.read(cx).tools_open);
+        assert!(!root.read(cx).tabs_open);
+    });
+    visual.update(|window, _| window.remove_window());
+}
+#[gpui::test]
+fn tab_shortcuts_and_tabs_menu_target_the_correct_split_pane(cx: &mut TestAppContext) {
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let root = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            if !w.split {
+                w.toggle(window, cx);
+            }
+            w.right.as_ref().unwrap().update(cx, |v, cx| {
+                v.new_tab(explorer::session::home(), window, cx);
+            });
+        })
+    });
+    visual.simulate_keystrokes("ctrl-tab");
+    visual.read(|cx| {
+        let w = root.read(cx);
+        assert_eq!(w.right.as_ref().unwrap().read(cx).active, 0);
+        assert_eq!(w.left.read(cx).active, 0);
+    });
+    let button = visual.debug_bounds("workspace-tabs").unwrap();
+    visual.simulate_click(button.center(), Modifiers::none());
+    let right = visual.debug_bounds("workspace-tab-right-1000001").unwrap();
+    visual.simulate_click(right.center(), Modifiers::none());
+    visual.read(|cx| {
+        let w = root.read(cx);
+        assert_eq!(w.right.as_ref().unwrap().read(cx).active, 1);
+        assert_eq!(w.left.read(cx).active, 0);
+    });
+    visual.update(|window, _| window.remove_window());
+}
+
+#[gpui::test]
+fn cd_updates_tab_metadata_and_new_terminal_targets_without_changing_other_sessions(
+    cx: &mut TestAppContext,
+) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let (a, b) = f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.perform(super::Action::BuiltinTerminal, window, cx);
+            let a = v.tab().terminal.clone().unwrap();
+            v.perform(super::Action::NewTab, window, cx);
+            let b = v.tab().terminal.clone().unwrap();
+            v.switch_tab(1, window, cx);
+            a.update(cx, |t, cx| {
+                t.test_send("cd folder && printf 'CD_%s\\n' READY\r", cx)
+            });
+            (a, b)
+        })
+    });
+    let id = f.visual.read(|cx| a.read(cx).session_id());
+    wait_terminal_output(&mut f, &a, "CD_READY");
+    let expected = std::fs::canonicalize(&f.expected).unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        f.visual
+            .update(|window, cx| a.update(cx, |t, cx| t.test_poll(window, cx)));
+        f.visual.run_until_parked();
+        if f.visual.read(|cx| view.read(cx).tabs[1].path == expected) {
+            break;
+        }
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    f.visual.read(|cx| {
+        assert!(view.read(cx).tabs[1].title(cx).contains("folder"));
+        assert_eq!(a.read(cx).session_id(), id);
+        assert_eq!(
+            b.read(cx).directory(),
+            std::fs::canonicalize(&f.path).unwrap()
+        );
+    });
+    for control in ["cmd-t", "cmd-n", "button"] {
+        f.visual
+            .update(|window, cx| view.update(cx, |v, cx| v.switch_tab(1, window, cx)));
+        if control == "button" {
+            let p = f.point("terminal-new-tab");
+            f.click(p, Modifiers::none(), 1, false);
+        } else {
+            f.visual.simulate_keystrokes(control);
+        }
+        f.visual.read(|cx| {
+            let v = view.read(cx);
+            let new = v.tab().terminal.as_ref().unwrap().read(cx);
+            assert_eq!(new.directory(), expected);
+            assert_ne!(new.session_id(), id);
+        });
+    }
+}
+
+#[gpui::test]
+fn end_all_on_window_close_stops_hidden_pane_sessions_and_preserves_other_windows(
+    cx: &mut TestAppContext,
+) {
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let root = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    let terminals = visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            if !w.split {
+                w.toggle(window, cx);
+            }
+            w.left.update(cx, |v, cx| {
+                v.perform(super::Action::BuiltinTerminal, window, cx);
+                v.perform(super::Action::NewTab, window, cx);
+            });
+            w.right.as_ref().unwrap().update(cx, |v, cx| {
+                v.perform(super::Action::BuiltinTerminal, window, cx)
+            });
+            w.toggle(window, cx);
+            assert!(!w.split);
+            w.terminal_sessions(cx)
+        })
+    });
+    let other_window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let other_root = other_window.root(cx).unwrap();
+    let mut other_visual = VisualTestContext::from_window(*other_window, cx);
+    let other = other_visual.update(|window, cx| {
+        other_root.update(cx, |w, cx| {
+            w.left.update(cx, |v, cx| {
+                v.perform(super::Action::BuiltinTerminal, window, cx)
+            });
+            w.terminal_sessions(cx).pop().unwrap()
+        })
+    });
+    visual.update(|window, cx| root.update(cx, |w, cx| assert!(!w.request_close(window, cx))));
+    let cancel = visual.debug_bounds("terminal-cancel-close").unwrap();
+    visual.simulate_click(cancel.center(), Modifiers::none());
+    visual.read(|cx| {
+        let w = root.read(cx);
+        assert!(!w.closing);
+        assert!(!w.ending_all);
+        assert!(terminals.iter().all(|t| t.read(cx).running()));
+    });
+    visual.update(|window, cx| root.update(cx, |w, cx| assert!(!w.request_close(window, cx))));
+    let all = visual.debug_bounds("terminal-end-all").unwrap();
+    visual.simulate_click(all.center(), Modifiers::none());
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while cx.read(|cx| cx.windows().len()) == 2 {
+        visual.update(|window, cx| {
+            for terminal in &terminals {
+                terminal.update(cx, |t, cx| t.test_poll(window, cx));
+            }
+        });
+        visual.run_until_parked();
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    cx.read(|cx| assert!(terminals.iter().all(|t| !t.read(cx).running())));
+    other_visual
+        .update(|_, cx| other.update(cx, |t, cx| t.test_send("printf 'OTHER_%s\\n' ALIVE\r", cx)));
+    loop {
+        other_visual.update(|window, cx| other.update(cx, |t, cx| t.test_poll(window, cx)));
+        if other_visual.read(|cx| other.read(cx).test_text().contains("OTHER_ALIVE")) {
+            break;
+        }
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    other_visual.read(|cx| assert!(other.read(cx).running()));
+    other_visual.update(|window, _| window.remove_window());
+}
+#[gpui::test]
+fn quit_end_all_stops_sessions_across_windows_after_one_confirmation(cx: &mut TestAppContext) {
+    use crate::editor_quit::testing as quit;
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let root = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    let terminals = visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            if !w.split {
+                w.toggle(window, cx);
+            }
+            w.left.update(cx, |v, cx| {
+                v.perform(super::Action::BuiltinTerminal, window, cx);
+                v.perform(super::Action::NewTab, window, cx);
+            });
+            w.right.as_ref().unwrap().update(cx, |v, cx| {
+                v.perform(super::Action::BuiltinTerminal, window, cx)
+            });
+            w.toggle(window, cx);
+            w.terminal_sessions(cx)
+        })
+    });
+    let other_window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let other_root = other_window.root(cx).unwrap();
+    let mut other_visual = VisualTestContext::from_window(*other_window, cx);
+    let other = other_visual.update(|window, cx| {
+        other_root.update(cx, |w, cx| {
+            w.left.update(cx, |v, cx| {
+                v.perform(super::Action::BuiltinTerminal, window, cx)
+            });
+            w.terminal_sessions(cx)
+        })
+    });
+    cx.update(|cx| quit::install(cx));
+    assert_eq!(quit::request(), 0);
+    quit::drain();
+    visual.run_until_parked();
+    other_visual.run_until_parked();
+    if let Some(all) = visual.debug_bounds("terminal-end-all") {
+        visual.simulate_click(all.center(), Modifiers::none());
+    } else {
+        let all = other_visual.debug_bounds("terminal-end-all").unwrap();
+        other_visual.simulate_click(all.center(), Modifiers::none());
+    }
+    quit::drain();
+    // A late callback from a stale Cancel button cannot undo an accepted shutdown.
+    visual.update(|_, cx| terminals[0].update(cx, |t, cx| t.test_cancel(cx)));
+    quit::drain();
+    assert!(crate::editor_quit::ending_all_terminals());
+    assert_eq!(
+        quit::terminated(),
+        0,
+        "UI must wait for child cleanup before terminating"
+    );
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while quit::terminated() == 0 {
+        visual.update(|window, cx| {
+            for terminal in &terminals {
+                terminal.update(cx, |t, cx| t.test_poll(window, cx));
+            }
+        });
+        other_visual.update(|window, cx| {
+            for terminal in &other {
+                terminal.update(cx, |t, cx| t.test_poll(window, cx));
+            }
+        });
+        quit::drain();
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    cx.read(|cx| {
+        assert!(
+            terminals
+                .iter()
+                .chain(other.iter())
+                .all(|t| !t.read(cx).running())
+        )
+    });
+    assert_eq!(quit::terminated(), 1);
+    visual.update(|window, _| window.remove_window());
+    other_visual.update(|window, _| window.remove_window());
+}
+#[gpui::test]
+fn end_all_window_close_rechecks_transfer_blockers_before_stopping_shells(cx: &mut TestAppContext) {
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let root = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    let terminal = visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            w.left.update(cx, |v, cx| {
+                v.perform(super::Action::BuiltinTerminal, window, cx)
+            });
+            w.left
+                .update(cx, |v, cx| v.perform(super::Action::CloseTab, window, cx));
+            assert!(!w.request_close(window, cx));
+            w.terminal_sessions(cx).pop().unwrap()
+        })
+    });
+    let (_tx, rx) = std::sync::mpsc::channel();
+    visual.update(|_, cx| {
+        root.update(cx, |w, cx| {
+            w.left.update(cx, |v, cx| {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                v.running = Some(super::Running {
+                    size_paths: vec![],
+                    cancel: cancel.clone(),
+                    control: std::sync::Arc::new(crate::jobs::Control::new(cancel, true)),
+                    rx,
+                    label: "Working".into(),
+                    bytes: 0,
+                    worker: None,
+                    cut_clipboard_version: None,
+                });
+                cx.notify();
+            })
+        })
+    });
+    visual.run_until_parked();
+    let all = visual.debug_bounds("terminal-end-all").unwrap();
+    visual.simulate_click(all.center(), Modifiers::none());
+    visual.read(|cx| {
+        let w = root.read(cx);
+        assert!(!w.ending_all);
+        assert!(!w.closing);
+        assert!(w.left.read(cx).queue_visible);
+    });
+    // A live command proves the bulk action did not send close to the shell.
+    visual.update(|_, cx| {
+        terminal.update(cx, |t, cx| {
+            t.test_send("printf 'BLOCKED_%s\\n' ALIVE\r", cx)
+        })
+    });
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        visual.update(|window, cx| terminal.update(cx, |t, cx| t.test_poll(window, cx)));
+        if visual.read(|cx| terminal.read(cx).test_text().contains("BLOCKED_ALIVE")) {
+            break;
+        }
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    visual.update(|window, cx| {
+        root.update(cx, |w, cx| w.left.update(cx, |v, _| v.running = None));
+        window.remove_window();
+    });
+}
+#[gpui::test]
+fn cancelling_quit_invalidates_queued_end_all_and_next_quit_reviews_again(cx: &mut TestAppContext) {
+    use crate::editor_quit::testing as quit;
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let terminal = f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.perform(super::Action::BuiltinTerminal, window, cx);
+            v.tab().terminal.clone().unwrap()
+        })
+    });
+    cx.update(|cx| quit::install(cx));
+    assert_eq!(quit::request(), 0);
+    quit::drain();
+    crate::editor_quit::end_all_terminals();
+    assert!(crate::editor_quit::ending_all_terminals());
+    crate::editor_quit::cancel_review();
+    quit::drain();
+    assert!(quit::idle());
+    assert!(!crate::editor_quit::ending_all_terminals());
+    f.visual
+        .update(|window, cx| terminal.update(cx, |t, cx| t.test_poll(window, cx)));
+    f.visual.read(|cx| assert!(terminal.read(cx).running()));
+    assert_eq!(quit::terminated(), 0);
+    assert_eq!(quit::request(), 0);
+    quit::drain();
+    assert!(!crate::editor_quit::ending_all_terminals());
+    assert!(f.visual.debug_bounds("terminal-end-all").is_some());
+    let cancel = f.point("terminal-cancel-close");
+    f.click(cancel, Modifiers::none(), 1, false);
+    quit::drain();
+    assert!(quit::idle());
+}
+
+#[gpui::test]
+fn vertical_trackpad_motion_with_sideways_drift_keeps_columns_in_place(cx: &mut TestAppContext) {
+    let mut f = scroll_fixture(cx);
+    let area = f.visual.debug_bounds("files-area").unwrap();
+    for _ in 0..12 {
+        wheel(&mut f, gpui::ScrollDelta::Pixels(point(px(-4.), px(-80.))));
+    }
+    f.visual.read(|cx| {
+        let v = f.view.read(cx);
+        assert!(v.scroll.0.borrow().base_handle.offset().y < px(0.));
+        assert_eq!(
+            v.files_horizontal_scroll.offset().x,
+            px(0.),
+            "Small trackpad X drift during a vertical scroll must not pan columns"
+        );
+    });
+    assert_eq!(f.visual.debug_bounds("files-area").unwrap(), area);
+}
+#[gpui::test]
+fn short_folder_vertical_overscroll_does_not_push_file_names_sideways(cx: &mut TestAppContext) {
+    let mut f = scroll_fixture(cx);
+    let view = f.view.clone();
+    let entries = f.visual.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let entries = v.tab().entries[..8].to_vec();
+            v.tab_mut().entries.clear();
+            v.tab_mut().loading = true;
+            v.rebuild(cx);
+            entries
+        })
+    });
+    for _ in 0..6 {
+        wheel(&mut f, gpui::ScrollDelta::Pixels(point(px(-8.), px(-100.))));
+    }
+    f.visual
+        .read(|cx| assert_eq!(view.read(cx).files_horizontal_scroll.offset().x, px(0.)));
+    f.visual.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.tab_mut().entries = entries;
+            v.tab_mut().loading = false;
+            v.rebuild(cx);
+        })
+    });
+    for _ in 0..12 {
+        wheel(&mut f, gpui::ScrollDelta::Pixels(point(px(-8.), px(-100.))));
+    }
+    f.visual.read(|cx| {
+        assert_eq!(
+            view.read(cx).files_horizontal_scroll.offset().x,
+            px(0.),
+            "A folder that already fits vertically must stay aligned during downward scroll"
+        )
+    });
+}
+
+#[gpui::test]
+fn deliberate_horizontal_motion_ignores_small_vertical_drift_and_other_regions(
+    cx: &mut TestAppContext,
+) {
+    let mut f = scroll_fixture(cx);
+    let view = f.view.clone();
+    let top = f
+        .visual
+        .read(|cx| view.read(cx).scroll.0.borrow().base_handle.offset().y);
+    wheel(&mut f, gpui::ScrollDelta::Pixels(point(px(-140.), px(-3.))));
+    let horizontal = f.visual.read(|cx| {
+        let v = view.read(cx);
+        assert_eq!(v.scroll.0.borrow().base_handle.offset().y, top);
+        assert!(v.files_horizontal_scroll.offset().x < px(0.));
+        v.files_horizontal_scroll.offset().x
+    });
+    wheel(&mut f, gpui::ScrollDelta::Pixels(point(px(-3.), px(-80.))));
+    f.visual
+        .read(|cx| assert_eq!(view.read(cx).files_horizontal_scroll.offset().x, horizontal));
+    let area = f.visual.debug_bounds("files-area").unwrap();
+    let outside = point(area.left() - px(15.), area.top() + px(60.));
+    f.visual
+        .simulate_mouse_move(outside, None, Modifiers::none());
+    f.visual.simulate_event(gpui::ScrollWheelEvent {
+        position: outside,
+        delta: gpui::ScrollDelta::Pixels(point(px(-100.), px(0.))),
+        ..Default::default()
+    });
+    f.visual
+        .read(|cx| assert_eq!(view.read(cx).files_horizontal_scroll.offset().x, horizontal));
+}
+fn touch_file_scroll(f: &mut Fixture, x: f32, y: f32, phase: gpui::TouchPhase) {
+    let area = f.visual.debug_bounds("files-area").unwrap();
+    let position = point(area.left() + px(80.), area.top() + px(100.));
+    f.visual
+        .simulate_mouse_move(position, None, Modifiers::none());
+    f.visual.simulate_event(gpui::ScrollWheelEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(point(px(x), px(y))),
+        touch_phase: phase,
+        ..Default::default()
+    });
+    f.visual.run_until_parked();
+}
+#[gpui::test]
+fn touch_scroll_locks_vertical_intent_through_sideways_momentum_and_resets_for_new_gesture(
+    cx: &mut TestAppContext,
+) {
+    let mut f = scroll_fixture(cx);
+    let view = f.view.clone();
+    touch_file_scroll(&mut f, -0.5, 0., gpui::TouchPhase::Started);
+    touch_file_scroll(&mut f, -1., -80., gpui::TouchPhase::Moved);
+    touch_file_scroll(&mut f, 0., 0., gpui::TouchPhase::Ended);
+    touch_file_scroll(&mut f, -3., 0., gpui::TouchPhase::Moved);
+    f.visual.read(|cx| {
+        let v = view.read(cx);
+        assert_eq!(v.files_horizontal_scroll.offset().x, px(0.));
+        assert!(v.scroll.0.borrow().base_handle.offset().y < px(0.));
+    });
+    let y = f
+        .visual
+        .read(|cx| view.read(cx).scroll.0.borrow().base_handle.offset().y);
+    touch_file_scroll(&mut f, -100., -1., gpui::TouchPhase::Started);
+    f.visual.read(|cx| {
+        let v = view.read(cx);
+        assert!(v.files_horizontal_scroll.offset().x < px(0.));
+        assert_eq!(v.scroll.0.borrow().base_handle.offset().y, y);
+    });
+    touch_file_scroll(&mut f, 0., 0., gpui::TouchPhase::Ended);
+}
+#[gpui::test]
+fn grouped_vertical_trackpad_drift_and_shift_wheel_use_separate_axes(cx: &mut TestAppContext) {
+    let mut f = scroll_fixture(cx);
+    let view = f.view.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.perform(super::Action::GroupExtension, window, cx)
+        })
+    });
+    for _ in 0..8 {
+        wheel(&mut f, gpui::ScrollDelta::Pixels(point(px(-5.), px(-120.))));
+    }
+    f.visual.read(|cx| {
+        let v = view.read(cx);
+        assert_eq!(v.files_horizontal_scroll.offset().x, px(0.));
+        assert!(v.grouped_scroll.logical_scroll_top().item_ix > 0);
+    });
+    let top = f
+        .visual
+        .read(|cx| view.read(cx).grouped_scroll.logical_scroll_top());
+    let area = f.visual.debug_bounds("files-area").unwrap();
+    let position = area.center();
+    let modifiers = Modifiers {
+        shift: true,
+        ..Modifiers::none()
+    };
+    f.visual.simulate_mouse_move(position, None, modifiers);
+    f.visual.simulate_event(gpui::ScrollWheelEvent {
+        position,
+        modifiers,
+        delta: gpui::ScrollDelta::Lines(point(0., -4.)),
+        ..Default::default()
+    });
+    f.visual.read(|cx| {
+        let v = view.read(cx);
+        assert!(v.files_horizontal_scroll.offset().x < px(0.));
+        assert_eq!(v.grouped_scroll.logical_scroll_top().item_ix, top.item_ix);
+        assert_eq!(
+            v.grouped_scroll.logical_scroll_top().offset_in_item,
+            top.offset_in_item
+        );
+    });
+}
+
+fn tab_ui_click(visual: &mut VisualTestContext, selector: &'static str) {
+    visual.run_until_parked();
+    let bounds = visual
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} must render"));
+    visual.simulate_click(bounds.center(), Modifiers::none());
+    visual.run_until_parked();
+}
+fn tab_ui_context(visual: &mut VisualTestContext, selector: &'static str) {
+    visual.run_until_parked();
+    let bounds = visual.debug_bounds(selector).unwrap();
+    visual.simulate_event(MouseDownEvent {
+        button: MouseButton::Right,
+        position: bounds.center(),
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    visual.simulate_event(MouseUpEvent {
+        button: MouseButton::Right,
+        position: bounds.center(),
+        modifiers: Modifiers::none(),
+        click_count: 1,
+    });
+    visual.run_until_parked();
+}
+#[gpui::test]
+fn creation_menu_can_open_either_tab_type_when_only_a_terminal_exists(cx: &mut TestAppContext) {
+    let path = std::env::temp_dir().canonicalize().unwrap();
+    let handle = cx.add_window(|window, cx| {
+        super::Workspace::with_initial(Some((path.clone(), true)), window, cx)
+    });
+    let root = handle.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*handle, cx);
+    let terminal = visual.read(|cx| {
+        let pane = root.read(cx).left.read(cx);
+        assert_eq!(pane.tabs.len(), 1);
+        pane.tab().terminal.clone().unwrap()
+    });
+    tab_ui_click(&mut visual, "new-tab-options");
+    assert!(visual.debug_bounds("create-terminal-tab").is_some());
+    tab_ui_click(&mut visual, "create-folder-tab");
+    visual.read(|cx| {
+        let pane = root.read(cx).left.read(cx);
+        assert_eq!(pane.tabs.len(), 2);
+        assert!(!pane.tab().is_tool());
+        assert_eq!(pane.tab().path, path);
+        assert!(terminal.read(cx).running());
+    });
+    tab_ui_click(&mut visual, "new-tab-options");
+    tab_ui_click(&mut visual, "create-terminal-tab");
+    visual.read(|cx| {
+        let pane = root.read(cx).left.read(cx);
+        assert_eq!(pane.tabs.len(), 3);
+        let new = pane.tab().terminal.as_ref().unwrap();
+        assert_ne!(new.read(cx).session_id(), terminal.read(cx).session_id());
+        assert_eq!(new.read(cx).current_directory(), path);
+    });
+    visual.update(|window, _| window.remove_window());
+}
+#[gpui::test]
+fn explicit_new_windows_have_one_requested_tab_and_repeat_window_follows_active_type(
+    cx: &mut TestAppContext,
+) {
+    let path = std::env::temp_dir().canonicalize().unwrap();
+    let handle = cx.add_window(|window, cx| {
+        super::Workspace::with_initial(Some((path.clone(), true)), window, cx)
+    });
+    let root = handle.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*handle, cx);
+    tab_ui_click(&mut visual, "new-tab-options");
+    tab_ui_click(&mut visual, "create-folder-window");
+    let folder_handle = cx.read(|cx| {
+        cx.windows()
+            .into_iter()
+            .find(|h| h.window_id() != handle.window_id())
+            .unwrap()
+            .downcast::<super::Workspace>()
+            .unwrap()
+    });
+    let folder = folder_handle.entity(cx).unwrap();
+    cx.read(|cx| {
+        let workspace = folder.read(cx);
+        let pane = workspace.left.read(cx);
+        assert!(!workspace.split);
+        assert_eq!(pane.tabs.len(), 1);
+        assert!(!pane.tab().is_tool());
+        assert_eq!(pane.tab().path, path);
+    });
+    visual.update(|window, cx| {
+        root.read(cx)
+            .left
+            .clone()
+            .update(cx, |p, cx| p.perform(super::Action::NewWindow, window, cx))
+    });
+    cx.read(|cx| {
+        assert_eq!(cx.windows().len(), 3);
+        let sessions = cx
+            .windows()
+            .iter()
+            .filter_map(|h| h.downcast::<super::Workspace>())
+            .filter_map(|h| h.read(cx).ok())
+            .flat_map(|w| w.terminal_sessions(cx))
+            .map(|t| t.read(cx).session_id())
+            .collect::<Vec<_>>();
+        assert_eq!(sessions.len(), 2);
+        assert_ne!(sessions[0], sessions[1]);
+    });
+    // Closing the folder window's last tab closes that window, not every terminal window.
+    folder_handle
+        .update(cx, |w, window, cx| {
+            w.left
+                .update(cx, |p, cx| p.perform(super::Action::CloseTab, window, cx))
+        })
+        .unwrap();
+    cx.read(|cx| assert_eq!(cx.windows().len(), 2));
+    cx.update(|cx| {
+        for h in cx.windows() {
+            h.update(cx, |_, w, _| w.remove_window()).unwrap();
+        }
+    });
+}
+#[gpui::test]
+fn tab_context_reorders_without_changing_selection_and_moves_session_between_panes(
+    cx: &mut TestAppContext,
+) {
+    let handle = cx.add_window(|window, cx| {
+        super::Workspace::with_initial(Some((std::env::temp_dir(), false)), window, cx)
+    });
+    let root = handle.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*handle, cx);
+    let (terminal, id, active) = visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            w.left.update(cx, |p, cx| {
+                p.perform(super::Action::TerminalTab, window, cx);
+                let terminal = p.tab().terminal.clone().unwrap();
+                let id = p.tab().id;
+                p.perform(super::Action::FolderTab, window, cx);
+                (terminal, id, p.tab().id)
+            })
+        })
+    });
+    let selector: &'static str = Box::leak(format!("folder-tab-{id}").into_boxed_str());
+    tab_ui_context(&mut visual, selector);
+    tab_ui_click(&mut visual, "tab-move-left");
+    visual.read(|cx| {
+        let p = root.read(cx).left.read(cx);
+        assert_eq!(p.tabs[0].id, id);
+        assert_eq!(p.tab().id, active);
+    });
+    tab_ui_context(&mut visual, selector);
+    tab_ui_click(&mut visual, "tab-move-pane");
+    visual.read(|cx| {
+        let w = root.read(cx);
+        assert!(w.split);
+        assert!(w.left.read(cx).tabs.iter().all(|t| t.terminal.is_none()));
+        assert_eq!(
+            w.right
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .tab()
+                .terminal
+                .as_ref()
+                .unwrap(),
+            &terminal
+        );
+        assert!(terminal.read(cx).running());
+    });
+    // A pending close review must not be moved away from the reviewing host.
+    visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            assert!(!w.request_close(window, cx));
+            let right = w.right.clone().unwrap();
+            let id = right.read(cx).tab().id;
+            assert!(!right.read(cx).can_move_tab(id, cx));
+        })
+    });
+    visual.simulate_keystrokes("escape");
+    visual.update(|window, _| window.remove_window());
+}
+#[gpui::test]
+fn moved_terminal_keeps_environment_and_polls_after_source_window_closes(cx: &mut TestAppContext) {
+    let handle = cx.add_window(|window, cx| {
+        super::Workspace::with_initial(Some((std::env::temp_dir(), true)), window, cx)
+    });
+    let root = handle.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*handle, cx);
+    let (source, id, terminal) = visual.read(|cx| {
+        let pane = root.read(cx).left.clone();
+        let tab = pane.read(cx).tab();
+        (pane.clone(), tab.id, tab.terminal.clone().unwrap())
+    });
+    visual.update(|_, cx| {
+        terminal.update(cx, |t, cx| {
+            t.test_send("export EXPLORER_MOVE_TEST=preserved\r", cx)
+        })
+    });
+    let destination = cx.add_window(|window, cx| {
+        super::Workspace::with_initial(Some((std::env::temp_dir(), false)), window, cx)
+    });
+    destination
+        .update(cx, |w, window, cx| {
+            w.left
+                .update(cx, |p, cx| p.perform(super::Action::FolderTab, window, cx))
+        })
+        .unwrap();
+    let target = destination.root(cx).unwrap();
+    let mut other_visual = VisualTestContext::from_window(*destination, cx);
+    let session = visual.read(|cx| terminal.read(cx).session_id());
+    visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            w.run_tab_command(
+                super::TabCommand::Window(destination, false),
+                source.clone(),
+                Some(id),
+                window,
+                cx,
+            )
+        })
+    });
+    visual.read(|cx| {
+        assert!(root.read(cx).terminal_sessions(cx).is_empty());
+        assert!(root.read(cx).left.read(cx).tabs.len() >= 1);
+        assert_eq!(
+            target
+                .read(cx)
+                .left
+                .read(cx)
+                .tab()
+                .terminal
+                .as_ref()
+                .unwrap(),
+            &terminal
+        );
+        assert_eq!(terminal.read(cx).session_id(), session);
+    });
+    visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            assert!(w.request_close(window, cx));
+            window.remove_window();
+        })
+    });
+    other_visual.update(|_, cx| {
+        terminal.update(cx, |t, cx| {
+            t.test_send("cd /; printf 'MOVED_%s\\n' \"$EXPLORER_MOVE_TEST\"\r", cx)
+        })
+    });
+    // Exercise the migrated production polling task, without manually polling the terminal.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(25));
+        other_visual.run_until_parked();
+        if other_visual.read(|cx| {
+            terminal.read(cx).test_text().contains("MOVED_preserved")
+                && target.read(cx).left.read(cx).tab().path == PathBuf::from("/")
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "terminal polling must survive source-window removal"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    other_visual.simulate_keystrokes("cmd-w");
+    let end = other_visual.debug_bounds("terminal-confirm-close").unwrap();
+    assert!(
+        other_visual.debug_bounds("terminal-cancel-close").is_some(),
+        "close events must route to the destination"
+    );
+    other_visual.simulate_click(end.center(), Modifiers::none());
+    while other_visual.read(|cx| terminal.read(cx).running()) {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(25));
+        other_visual.run_until_parked();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    other_visual.read(|cx| {
+        let pane = target.read(cx).left.read(cx);
+        assert_eq!(pane.tabs.len(), 2);
+        assert!(pane.tabs.iter().all(|t| t.terminal.is_none()));
+    });
+    other_visual.update(|window, _| window.remove_window());
+}
+#[gpui::test]
+fn moving_only_folder_to_new_window_preserves_history_search_and_selection(
+    cx: &mut TestAppContext,
+) {
+    let path = std::env::temp_dir().join(format!(
+        "explorer-tab-move-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, AtomicOrdering::Relaxed)
+    ));
+    std::fs::create_dir_all(&path).unwrap();
+    let path = path.canonicalize().unwrap();
+    let file = path.join("keep.txt");
+    std::fs::write(&file, b"move state").unwrap();
+    let handle = cx.add_window(|window, cx| {
+        super::Workspace::with_initial(Some((path.clone(), false)), window, cx)
+    });
+    let root = handle.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*handle, cx);
+    visual.update(|_, cx| {
+        root.read(cx).left.clone().update(cx, |p, _| {
+            let tab = p.tab_mut();
+            tab.entries = vec![Entry::read(file.clone()).unwrap()];
+            tab.history = vec![std::env::temp_dir(), path.clone()];
+            tab.position = 1;
+            tab.query = "keep".into();
+            tab.selected.insert(file.clone());
+            tab.cursor = Some(file.clone());
+        })
+    });
+    tab_ui_context(&mut visual, "folder-tab-0");
+    tab_ui_click(&mut visual, "tab-move-new-window");
+    let destination = cx.read(|cx| {
+        cx.windows()
+            .into_iter()
+            .find(|h| h.window_id() != handle.window_id())
+            .unwrap()
+            .downcast::<super::Workspace>()
+            .unwrap()
+    });
+    cx.read(|cx| {
+        let workspace = destination.read(cx).unwrap();
+        let pane = workspace.left.read(cx);
+        assert_eq!(pane.tabs.len(), 1);
+        assert_eq!(pane.tab().path, path);
+        assert_eq!(pane.tab().history, vec![std::env::temp_dir(), path.clone()]);
+        assert_eq!(pane.tab().position, 1);
+        assert_eq!(pane.tab().query, "keep");
+        assert!(pane.tab().selected.contains(&file));
+        assert_eq!(pane.tab().cursor.as_ref(), Some(&file));
+        assert!(
+            root.read(cx)
+                .left
+                .read(cx)
+                .tabs
+                .iter()
+                .all(|t| t.path != path)
+        );
+    });
+    cx.update(|cx| {
+        for h in cx.windows() {
+            h.update(cx, |_, w, _| w.remove_window()).unwrap();
+        }
+    });
+    std::fs::remove_dir_all(path).unwrap();
+}
+#[gpui::test]
+fn move_rejects_full_or_closed_destination_without_losing_source_tab(cx: &mut TestAppContext) {
+    let handle = cx.add_window(|window, cx| {
+        super::Workspace::with_initial(Some((std::env::temp_dir(), true)), window, cx)
+    });
+    let root = handle.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*handle, cx);
+    let (source, id) = visual.read(|cx| {
+        (
+            root.read(cx).left.clone(),
+            root.read(cx).left.read(cx).tab().id,
+        )
+    });
+    let destination = cx.add_window(|window, cx| {
+        super::Workspace::with_initial(Some((std::env::temp_dir(), false)), window, cx)
+    });
+    destination
+        .update(cx, |w, _, cx| {
+            w.left.update(cx, |p, _| {
+                while p.tabs.len() < 64 {
+                    p.tabs.push(Tab::new(p.next_tab, std::env::temp_dir()));
+                    p.next_tab += 1;
+                }
+            })
+        })
+        .unwrap();
+    visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            w.run_tab_command(
+                super::TabCommand::Window(destination, false),
+                source.clone(),
+                Some(id),
+                window,
+                cx,
+            )
+        })
+    });
+    visual.read(|cx| {
+        assert_eq!(source.read(cx).tabs.len(), 1);
+        assert!(
+            source
+                .read(cx)
+                .tab()
+                .terminal
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .running()
+        );
+    });
+    destination
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            w.run_tab_command(
+                super::TabCommand::Window(destination, false),
+                source.clone(),
+                Some(id),
+                window,
+                cx,
+            )
+        })
+    });
+    visual.read(|cx| assert_eq!(source.read(cx).tabs.len(), 1));
+    visual.update(|window, _| window.remove_window());
+}
+
+#[gpui::test]
+fn moved_tool_subscriptions_work_after_the_original_window_closes(cx: &mut TestAppContext) {
+    let path = std::env::temp_dir().canonicalize().unwrap();
+    let source_window = cx.add_window(|window, cx| {
+        super::Workspace::with_initial(Some((path.clone(), false)), window, cx)
+    });
+    let source_root = source_window.root(cx).unwrap();
+    let mut source_visual = VisualTestContext::from_window(*source_window, cx);
+    let (source, screenshots_id, screenshots, duplicates_id, duplicates) =
+        source_visual.update(|window, cx| {
+            let source = source_root.read(cx).left.clone();
+            source.update(cx, |pane, cx| {
+                pane.perform(super::Action::Screenshots, window, cx);
+                let screenshots_id = pane.tab().id;
+                let screenshots = pane.tab().screenshots.clone().unwrap();
+                pane.perform(super::Action::Duplicates, window, cx);
+                (
+                    source.clone(),
+                    screenshots_id,
+                    screenshots,
+                    pane.tab().id,
+                    pane.tab().duplicates.clone().unwrap(),
+                )
+            })
+        });
+    let destination = cx.add_window(|window, cx| {
+        super::Workspace::with_initial(Some((path.clone(), false)), window, cx)
+    });
+    let root = destination.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*destination, cx);
+    for id in [screenshots_id, duplicates_id] {
+        source_visual.update(|window, cx| {
+            source_root.update(cx, |w, cx| {
+                w.run_tab_command(
+                    super::TabCommand::Window(destination, false),
+                    source.clone(),
+                    Some(id),
+                    window,
+                    cx,
+                )
+            })
+        });
+    }
+    source_visual.update(|window, cx| {
+        source_root.update(cx, |w, cx| {
+            assert!(w.request_close(window, cx));
+            window.remove_window();
+        })
+    });
+    visual.update(|_, cx| {
+        screenshots.update(cx, |_, cx| {
+            cx.emit(crate::screenshot_window::ScreenshotEvent::OpenFolder(
+                path.clone(),
+            ))
+        })
+    });
+    visual.read(|cx| {
+        let pane = root.read(cx).left.read(cx);
+        assert_eq!(pane.tabs.len(), 4);
+        assert_eq!(pane.tab().path, path);
+        assert!(!pane.tab().is_tool());
+    });
+    visual.update(|window, cx| {
+        root.read(cx).left.clone().update(cx, |pane, cx| {
+            let index = pane
+                .tabs
+                .iter()
+                .position(|t| t.duplicates.as_ref() == Some(&duplicates))
+                .unwrap();
+            pane.switch_tab(index, window, cx);
+        })
+    });
+    visual.run_until_parked();
+    visual.simulate_keystrokes("cmd-f");
+    visual.simulate_input("anything");
+    visual.simulate_keystrokes("enter");
+    visual.update(|window, cx| {
+        assert!(
+            gpui::Focusable::focus_handle(duplicates.read(cx), cx).is_focused(window),
+            "the moved filter's Submit handler must focus the destination tool"
+        )
+    });
+    visual.update(|window, _| window.remove_window());
+}
+
+#[gpui::test]
+fn tabs_list_can_review_a_hidden_pane_terminal_without_losing_its_session(cx: &mut TestAppContext) {
+    let handle = cx.add_window(|window, cx| {
+        super::Workspace::with_initial(Some((std::env::temp_dir(), false)), window, cx)
+    });
+    let root = handle.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*handle, cx);
+    let (id, terminal) = visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            w.toggle(window, cx);
+            let (id, terminal) = w.right.as_ref().unwrap().update(cx, |pane, cx| {
+                pane.perform(super::Action::TerminalTab, window, cx);
+                (pane.tab().id, pane.tab().terminal.clone().unwrap())
+            });
+            w.toggle(window, cx);
+            (id, terminal)
+        })
+    });
+    tab_ui_click(&mut visual, "workspace-tabs");
+    let selector: &'static str = Box::leak(format!("workspace-tab-right-{id}").into_boxed_str());
+    tab_ui_context(&mut visual, selector);
+    tab_ui_click(&mut visual, "tab-menu-close");
+    visual.read(|cx| {
+        assert!(root.read(cx).split);
+        assert!(terminal.read(cx).running());
+        assert!(!terminal.read(cx).can_move());
+    });
+    tab_ui_click(&mut visual, "terminal-cancel-close");
+    visual.read(|cx| assert!(terminal.read(cx).can_move() && terminal.read(cx).running()));
+    visual.update(|window, _| window.remove_window());
 }

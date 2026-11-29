@@ -2,7 +2,7 @@
 
 A native Rust + GPUI file manager with a Windows 11 Explorer-style interface: neutral surfaces, compact tabs and command bar, yellow folder icons, a navigation tree, details/grid views, and an optional preview pane. GPUI renders the interface directly; there is no browser or webview.
 
-**Version 0.10.0 built.** Built-in terminals now open as Explorer tabs with independent shell sessions. Media viewers navigate between images, videos, and audio in the same folder, with expanded format recognition and an optional cancellable FFmpeg fallback for files macOS cannot decode. Compiler checks and all 333 tests pass (167 core, 11 worker, 19 native-operation, and 136 rendered GPUI tests), including real FFmpeg conversion tests. The optimized release, ad hoc app signature, and DMG checksum are verified; the installer is `dist/Explorer-0.10.0-macOS.dmg`. Full Windows Explorer/Finder parity and Windows builds are not claimed.
+**Version 0.11.0 built.** Adds explicit folder/terminal tab and window creation, and tab moves between panes and Explorer windows while preserving terminal sessions. Includes the 0.10.4 trackpad scrolling fix, bulk terminal shutdown, live working-directory tracking, keyboard tab switching, and overflow tab list. Compiler checks and all 359 tests pass (170 core, 11 worker, 19 native-operation, and 159 rendered GPUI tests). The optimized release, ad hoc app signature, and DMG checksum are verified; the installer is `dist/Explorer-0.11.0-macOS.dmg`. Full Windows Explorer/Finder parity and Windows builds are not claimed.
 
 ## Run
 
@@ -45,7 +45,7 @@ Open the versioned DMG generated in `dist/` and drag Explorer onto Applications.
 
 ## Implemented in the source
 
-- Independent tabs with back/forward history; breadcrumbs, editable paths, `~` expansion, and parent navigation.
+- Independent tabs and Explorer windows with back/forward history; breadcrumbs, editable paths, `~` expansion, and parent navigation. The arrow beside `+` and the File menu explicitly create folder or terminal tabs/windows, regardless of the current tab type. New Tab / `+` repeats the current type; File → New Window also follows the current type. Right-click a tab, including a row in the Tabs list, to reorder it or move it to the other pane, a new window, or an existing Explorer window/pane. Terminal moves preserve the same PTY, environment, directory, scrollback, and running commands. Moving a pane’s last tab leaves a Home tab; closing the last folder tab closes its window without quitting other Explorer windows. Busy screenshots/archive operations and pending terminal close reviews must finish or be cancelled before moving. The Tabs list includes hidden-pane tabs and reveals their pane on selection.
 - Expandable folder tree, common macOS locations, mounted volumes, iCloud Drive when present, and persistent folder pins.
 - Nine virtualized views: extra large, large, medium, and small icons; List; Details; Tiles; Content; and Compact details. Natural filename sorting, folders first, and a hidden-file toggle. Icon views use vector file-type icons; content thumbnails are not implemented.
 - View → Group by… groups by type, extension, local modified-date ranges, or size, with independent group direction and clickable collapse/expand headers. Size grouping requests folder calculations. Sorting works within groups; keyboard/type-to-select reveals collapsed matches.
@@ -83,13 +83,17 @@ The viewer first tries macOS decoding. If that fails and **FFmpeg is installed**
 
 ## Built-in terminal tabs
 
-Right-click a folder or file and choose **Open Built-in Terminal**. A folder starts the shell there; a file uses its containing folder. The background menu uses the folder being browsed, even with another item selected. Folder symlinks resolve to their target. Each invocation opens a terminal tab in the current Explorer pane, alongside folder tabs, with its own PTY, shell, working directory, and output. Switching tabs preserves running commands and output. Nothing opens automatically. **Open in Terminal** and the existing toolbar command still launch macOS Terminal externally. The command palette also offers Open built-in terminal tab.
+Right-click a folder or file and choose **Open Built-in Terminal**. A folder starts the shell there; a file uses its containing folder. The background menu uses the folder being browsed, even with another item selected. Folder symlinks resolve to their target. Each invocation opens a terminal tab in the current Explorer pane, alongside folder tabs, with its own PTY, shell, working directory, and output. Switching tabs preserves running commands and output. Terminal tabs show a distinct session number even when several start in the same folder, and each shell receives its own `TERM_SESSION_ID`. Nothing opens automatically. **Open in Terminal** and the existing toolbar command still launch macOS Terminal externally. The command palette also offers Open built-in terminal tab.
+
+The displayed path follows the active local process directory, including `cd` within Sh, Bash, Zsh and nested foreground shells. Returning from a nested shell restores the parent shell's directory. Tab labels, the Tabs list and new terminal actions use that path; changing directory keeps the same shell/session and environment. Tracking reads macOS process information on the PTY worker and reports physical filesystem paths asynchronously. If a query is unavailable, the last readable directory is retained. Remote SSH directory integration is not implemented.
 
 The built-in terminal runs your `$SHELL` as an interactive login shell (falling back to `/bin/zsh`). Directory paths are passed directly as the process working directory without inserting them into shell commands. The terminal supports ordinary shell editing, Tab completion and job control; Ctrl+C/D/Z; arrows and function keys; common ANSI cursor/erase/scroll/color sequences, 16/256/RGB colors, alternate-screen applications, bracketed paste, and basic mouse reporting. GPUI paints a fixed-cell terminal screen; the app uses neither a webview nor a native text control for this terminal.
 
-Use **New terminal tab**, **Command N**, or **Command T** while a terminal is active for another independent terminal tab in the same starting folder. **Command C/V** copy selected output/paste text; drag across output to select, or use Command A. Shift-drag selects text when a terminal application has enabled mouse reporting. The mouse wheel and scrollbar browse scrollback. **Command K** / Clear history clears scrollback; Ctrl+L remains the shell's screen-redraw command. **Command +/−/0** changes/resets the font size. Native text input supports UTF-8 and IME composition. Paste is bounded to 1 MiB and filters embedded escape/control sequences other than newlines/tabs. Terminal output cannot update the system clipboard via OSC 52.
+Use **New terminal tab**, **Command N**, or **Command T** while a terminal is active for another independent terminal tab at the current terminal directory. **Control Tab** / **Control Shift Tab** and **Command Shift ]** / **Command Shift [** switch between folder and tool tabs in the focused pane; **Option Command 1–8** selects a numbered tab and **Option Command 9** selects the last. Plain Tab and Shift Tab still go to the shell for completion. **Command C/V** copy selected output/paste text; drag across output to select, or use Command A. Shift-drag selects text when a terminal application has enabled mouse reporting. The mouse wheel and scrollbar browse scrollback. **Command K** / Clear history clears scrollback; Ctrl+L remains the shell's screen-redraw command. **Command +/−/0** changes/resets the font size. Native text input supports UTF-8 and IME composition. Paste is bounded to 1 MiB and filters embedded escape/control sequences other than newlines/tabs. Terminal output cannot update the system clipboard via OSC 52.
 
 Window resizing updates the PTY dimensions. Scrollback is bounded to 3,000 lines and 300,000 cells, output/input queues apply backpressure, and the visible grid is limited to 300 columns × 120 rows. Existing wrapped scrollback does not fully reflow on resize, complex joined-emoji layout is limited, and this implements common VT/ANSI sequences rather than complete xterm compatibility (graphics/image protocols, all terminal extensions, and configurable keymaps are not implemented). Test complex full-screen tools in a live macOS session; the external Terminal option remains available.
+
+When closing an Explorer window, **End all sessions and close** stops its terminal sessions in both panes, including hidden tabs. During application Quit, **End all sessions and quit** stops shell sessions across every Explorer window. **End session** retains individual review, and **Cancel** leaves the sessions being reviewed running. Once bulk shutdown starts, the UI waits for all shells to be reaped before closing; no per-session confirmations are repeated. Transfer, screenshot/archive and unsaved-editor checks still apply. Closing a single terminal tab offers only that session's close confirmation.
 
 Closing a live terminal or quitting asks before ending its shell. Cancel keeps it running. Confirming closes the PTY and reaps the shell on a worker; GPUI does not join a blocked child on its UI thread. Foreground commands normally receive a terminal hangup; intentionally detached jobs may continue. An exited shell leaves its output readable until its tab is closed. The tab close button and Command W close only that terminal tab after confirmation. Closing Explorer reviews every live terminal session in the window; quitting reviews all panes and windows. Terminal tabs are not restored on the next launch. Real PTY tests cover working directories, isolation, resize, interrupts, and cleanup; rendered tests cover command input, paste, Unicode/IME, copy, scrollback, context-menu tabs, independent shell state, hidden-pane quit review, close cancellation, and application quit review. Actual native-window interaction still needs a live macOS check.
 
@@ -102,6 +106,9 @@ Screenshots go to **`~/Pictures/Explorer Screenshots`** by default. **Change fol
 Capture needs macOS screen-recording permission. Explorer requests it only when you click **Take screenshot**. If denied, the tab explains how to enable Explorer under **System Settings → Privacy & Security → Screen Recording** (called **Screen & System Audio Recording** on some releases), and macOS may require reopening the app. Folder preferences are stored separately in `~/Library/Application Support/Explorer/screenshots`. The capture engine and controls use Rust; the OS capture command is `/usr/sbin/screencapture`. Automated tests use fake workers and PNG fixtures and never photograph the desktop. The actual selection overlay, hide/restore behavior, and permission prompt require a live macOS check.
 
 ## Views, Open With, and archives
+
+Vertical trackpad scrolling keeps file columns aligned, including at the end of a list and while a folder loads. Use a deliberate horizontal gesture or Shift + mouse wheel to pan wide columns. Column headers and rows move together within the file pane.
+
 
 Use the command bar's **View** menu for layouts, **Group by…**, and **Choose columns…**. Group headers show item counts and collapse on click. Repeating a letter still cycles through matching names in every view, including collapsed groups. Each folder remembers its presentation; existing saved layouts migrate automatically.
 
@@ -137,11 +144,15 @@ Editor recovery snapshots are written in the background about every two seconds 
 
 For `.json`/`.ipynb`, Validate JSON reports line/column errors and highlights the affected line. Automatic validation runs for documents up to 1 MB; the button validates larger supported documents. Format JSON is a single undoable edit and preserves key order, duplicate keys, Unicode strings, number literals (including arbitrary-precision numbers), encoding, and line-ending style. It does not save automatically. Go to line accepts a positive line or `line:column`, counts Unicode scalar columns, and reveals the caret; Command L focuses that input.
 
+Use **Tabs** beside **Tools** to list every open tab, including those beyond the visible strip. The scrollable list shows tab names, folder paths, terminal session numbers, and the active tab; dual-pane windows group tabs by pane.
+
 ## Keyboard shortcuts
 
 | Action | Shortcut |
 | --- | --- |
 | New / close tab | Command T / Command W |
+| Next / previous tab | Control Tab / Control Shift Tab, or Command Shift ] / Command Shift [ |
+| Jump to tab 1–8 / last tab | Option Command 1–8 / Option Command 9 |
 | Go to path / search | Command L / Command F |
 | Search subfolders | Enter in search field |
 | Back / forward / up | Command [ / Command ] / Command Up |
@@ -154,6 +165,7 @@ For `.json`/`.ipynb`, Validate JSON reports line/column errors and highlights th
 | Move to Trash | Command Backspace |
 | Properties / refresh | Command I / Command R |
 | Details / grid | Command 1 / Command 2 |
+| Pan wide columns horizontally | Horizontal gesture / Shift + mouse wheel |
 | Hidden files / preview pane | Shift Command . / Shift Command P |
 
 ## Verification

@@ -26,8 +26,9 @@ struct State {
     phase: Phase,
     generation: u64,
     queued: bool,
+    end_all_terminals: bool,
 }
-thread_local! {static STATE:RefCell<State>=const{RefCell::new(State{app:None,installed:false,phase:Phase::Idle,generation:0,queued:false})};}
+thread_local! {static STATE:RefCell<State>=const{RefCell::new(State{app:None,installed:false,phase:Phase::Idle,generation:0,queued:false,end_all_terminals:false})};}
 #[derive(Clone, Copy, Debug)]
 enum MainTask {
     Review(u64),
@@ -108,6 +109,7 @@ fn request() -> usize {
             return 1;
         }
         if state.phase == Phase::Idle {
+            state.end_all_terminals = false;
             state.generation = state.generation.wrapping_add(1);
             state.phase = Phase::Reviewing;
         }
@@ -137,6 +139,25 @@ fn schedule_review() {
 pub fn continue_review(_cx: &mut App) {
     schedule_review();
 }
+pub fn end_all_terminals() {
+    let active = STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.phase != Phase::Reviewing {
+            return false;
+        }
+        state.end_all_terminals = true;
+        true
+    });
+    if active {
+        schedule_review();
+    }
+}
+pub fn ending_all_terminals() -> bool {
+    STATE.with(|state| {
+        let state = state.borrow();
+        state.phase == Phase::Reviewing && state.end_all_terminals
+    })
+}
 pub fn cancel_review() {
     let generation = reset();
     trace("quit cancelled by user");
@@ -147,6 +168,7 @@ fn reset() -> u64 {
         let mut state = state.borrow_mut();
         state.phase = Phase::Idle;
         state.queued = false;
+        state.end_all_terminals = false;
         state.generation = state.generation.wrapping_add(1);
         state.generation
     })
@@ -381,6 +403,7 @@ pub(crate) mod testing {
                 phase: Phase::Idle,
                 generation: 0,
                 queued: false,
+                end_all_terminals: false,
             }
         });
         HOST.with(|host| *host.borrow_mut() = Some(Host::default()));

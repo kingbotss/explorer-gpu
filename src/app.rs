@@ -67,6 +67,7 @@ impl Palette {
 struct Tab {
     terminal: Option<Entity<crate::terminal_window::TerminalWindow>>,
     terminal_subscription: Option<Subscription>,
+    subscriptions: Vec<Subscription>,
     screenshots: Option<Entity<crate::screenshot_window::ScreenshotTool>>,
     archive: Option<Entity<crate::archive_window::ArchiveBrowser>>,
     duplicates: Option<Entity<crate::duplicates_window::Duplicates>>,
@@ -95,6 +96,7 @@ impl Tab {
         Self {
             terminal: None,
             terminal_subscription: None,
+            subscriptions: Vec::new(),
             screenshots: None,
             archive: None,
             duplicates: None,
@@ -117,6 +119,38 @@ impl Tab {
             watch: None,
             watch_dirty: false,
             refreshed: Instant::now(),
+        }
+    }
+    fn title(&self, cx: &App) -> String {
+        if let Some(terminal) = &self.terminal {
+            format!(
+                "Terminal #{} · {}",
+                terminal.read(cx).session_id(),
+                display_name(&self.path)
+            )
+        } else if self.duplicates.is_some() {
+            "Find duplicates".into()
+        } else if self.storage.is_some() {
+            "Large folders".into()
+        } else if self.screenshots.is_some() {
+            "Screenshots".into()
+        } else {
+            display_name(&self.path)
+        }
+    }
+    fn glyph(&self) -> &'static str {
+        if self.terminal.is_some() {
+            "terminal"
+        } else if self.screenshots.is_some() {
+            "camera"
+        } else if self.archive.is_some() {
+            "archive"
+        } else if self.duplicates.is_some() {
+            "search"
+        } else if self.storage.is_some() {
+            "drive"
+        } else {
+            "folder"
         }
     }
     fn is_tool(&self) -> bool {
@@ -159,6 +193,11 @@ enum SizeValue {
     Ready(fs::FolderSize),
     Failed(String),
 }
+#[derive(Clone, Copy)]
+enum FileScrollAxis {
+    Horizontal,
+    Vertical,
+}
 struct SizeWorker {
     cancel: Arc<AtomicBool>,
 }
@@ -184,8 +223,12 @@ struct Conflict {
     all: bool,
 }
 enum ExplorerEvent {
+    TabMenu(Option<usize>, Point<Pixels>),
+    CloseWindow,
     Split,
+    TabChanged,
     TerminalsChanged,
+    EndAllTerminals,
     CancelClose,
 }
 impl EventEmitter<ExplorerEvent> for Explorer {}
@@ -242,6 +285,11 @@ pub enum Action {
     Refresh,
     Home,
     NewTab,
+    FolderTab,
+    TerminalTab,
+    NewWindow,
+    FolderWindow,
+    TerminalWindow,
     CloseTab,
     NewFolder,
     NewFile,
@@ -379,6 +427,9 @@ pub struct Explorer {
     editing_address: bool,
     scroll: UniformListScrollHandle,
     files_horizontal_scroll: ScrollHandle,
+    files_scroll_gesture: Option<(FileScrollAxis, Instant)>,
+    files_scroll_touch: bool,
+    files_scroll_pending: Point<Pixels>,
     type_ahead: TypeAhead,
     clicks: RowClicks,
     deferred_listing: Option<Message>,
@@ -402,6 +453,9 @@ pub struct Explorer {
 }
 impl Explorer {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_path(None, window, cx)
+    }
+    fn with_path(path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Session::load(&Session::location());
         let address = cx.new(|cx| Input::new("Go to a folder…", cx));
         let search = cx.new(|cx| Input::new("Search this folder", cx));
@@ -412,7 +466,7 @@ impl Explorer {
         let batch_replace = cx.new(|cx| Input::new("Replace with", cx));
         let batch_start = cx.new(|cx| Input::new("First number", cx));
         let (tx, rx) = mpsc::channel();
-        let initial = std::env::args_os().nth(1).map(PathBuf::from);
+        let initial = path.or_else(|| std::env::args_os().nth(1).map(PathBuf::from));
         let paths = if let Some(p) = initial {
             vec![std::fs::canonicalize(p).unwrap_or_else(|_| session::home())]
         } else if settings.tabs.is_empty() {
@@ -467,6 +521,9 @@ impl Explorer {
             editing_address: false,
             scroll: UniformListScrollHandle::new(),
             files_horizontal_scroll: ScrollHandle::new(),
+            files_scroll_gesture: None,
+            files_scroll_touch: false,
+            files_scroll_pending: Point::default(),
             type_ahead: TypeAhead::default(),
             clicks: RowClicks::for_system(native::double_click_interval()),
             deferred_listing: None,
@@ -892,6 +949,9 @@ impl Explorer {
         self.collapsed.clear();
         self.type_ahead.clear();
         self.files_horizontal_scroll = ScrollHandle::new();
+        self.files_scroll_gesture = None;
+        self.files_scroll_touch = false;
+        self.files_scroll_pending = Point::default();
         self.remember_layout();
         self.trace(&format!("navigate {:?}", path));
         self.cancel_sizes();
@@ -952,6 +1012,9 @@ impl Explorer {
         }
         self.type_ahead.clear();
         self.files_horizontal_scroll = ScrollHandle::new();
+        self.files_scroll_gesture = None;
+        self.files_scroll_touch = false;
+        self.files_scroll_pending = Point::default();
         self.clicks.clear();
         self.cancel_sizes();
         if !self.tab().is_tool() && !self.tabs[index].is_tool() {
@@ -967,6 +1030,7 @@ impl Explorer {
         self.search.update(cx, |input, cx| input.set(query, cx));
         self.scroll = UniformListScrollHandle::new();
         self.rebuild(cx);
+        cx.emit(ExplorerEvent::TabChanged);
         if let Some(terminal) = &self.tab().terminal {
             terminal.read(cx).focus_handle().focus(window);
             self.save();
@@ -1031,7 +1095,7 @@ impl Explorer {
         let mut tab = Tab::new(self.next_tab, root.clone());
         self.next_tab += 1;
         let storage = cx.new(|cx| crate::storage_window::StorageAnalyzer::new(root, window, cx));
-        self.subscriptions.push(cx.subscribe_in(
+        tab.subscriptions.push(cx.subscribe_in(
             &storage,
             window,
             |this, _, event: &crate::storage_window::StorageEvent, window, cx| match event {
@@ -1086,7 +1150,7 @@ impl Explorer {
         let mut tab = Tab::new(self.next_tab, root);
         self.next_tab += 1;
         let screenshots = cx.new(|cx| crate::screenshot_window::ScreenshotTool::new(window, cx));
-        self.subscriptions.push(cx.subscribe_in(
+        tab.subscriptions.push(cx.subscribe_in(
             &screenshots,
             window,
             |this, _, event: &crate::screenshot_window::ScreenshotEvent, window, cx| match event {
@@ -1110,28 +1174,153 @@ impl Explorer {
                 let id = self.next_tab;
                 self.next_tab += 1;
                 let mut tab = Tab::new(id, terminal.read(cx).directory().to_path_buf());
-                tab.terminal_subscription = Some(cx.subscribe_in(
-                    &terminal,
-                    window,
-                    move |this, _, event: &crate::terminal_window::TerminalEvent, window, cx| {
-                        use crate::terminal_window::TerminalEvent;
-                        match event {
-                            TerminalEvent::New(path) => this.terminal_tab(path.clone(), window, cx),
-                            TerminalEvent::Close => {
-                                this.remove_tab(id, window, cx);
-                                cx.emit(ExplorerEvent::TerminalsChanged);
-                            }
-                            TerminalEvent::Changed => cx.emit(ExplorerEvent::TerminalsChanged),
-                            TerminalEvent::Cancelled => cx.emit(ExplorerEvent::CancelClose),
-                        }
-                    },
-                ));
                 tab.terminal = Some(terminal);
+                Self::bind_tab(&mut tab, window, cx);
                 self.tabs.push(tab);
                 self.switch_tab(self.tabs.len() - 1, window, cx);
             }
             Err(e) => self.result(Err(e), cx),
         }
+    }
+    fn bind_tab(tab: &mut Tab, window: &mut Window, cx: &mut Context<Self>) {
+        tab.terminal_subscription = None;
+        tab.subscriptions.clear();
+        let id = tab.id;
+        if let Some(terminal) = tab.terminal.clone() {
+            tab.terminal_subscription = Some(cx.subscribe_in(
+                &terminal,
+                window,
+                move |this, _, event: &crate::terminal_window::TerminalEvent, window, cx| {
+                    use crate::terminal_window::TerminalEvent;
+                    match event {
+                        TerminalEvent::New(path) => this.terminal_tab(path.clone(), window, cx),
+                        TerminalEvent::EndAll => cx.emit(ExplorerEvent::EndAllTerminals),
+                        TerminalEvent::DirectoryChanged(path) => {
+                            if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
+                                tab.path = path.clone();
+                                cx.notify();
+                            }
+                        }
+                        TerminalEvent::Close => {
+                            this.remove_tab(id, window, cx);
+                            cx.emit(ExplorerEvent::TerminalsChanged);
+                        }
+                        TerminalEvent::Changed => cx.emit(ExplorerEvent::TerminalsChanged),
+                        TerminalEvent::Cancelled => cx.emit(ExplorerEvent::CancelClose),
+                    }
+                },
+            ));
+        }
+        if let Some(storage) = &tab.storage {
+            tab.subscriptions.push(cx.subscribe_in(
+                storage,
+                window,
+                |this, _, event, window, cx| {
+                    let crate::storage_window::StorageEvent::OpenFolder(path) = event;
+                    this.new_tab(path.clone(), window, cx);
+                },
+            ));
+        }
+        if let Some(screenshots) = &tab.screenshots {
+            tab.subscriptions.push(cx.subscribe_in(
+                screenshots,
+                window,
+                |this, _, event, window, cx| {
+                    let crate::screenshot_window::ScreenshotEvent::OpenFolder(path) = event;
+                    this.new_tab(path.clone(), window, cx);
+                },
+            ));
+        }
+    }
+    fn tab_directory(&self, cx: &App) -> PathBuf {
+        if let Some(terminal) = &self.tab().terminal {
+            return terminal.read(cx).current_directory();
+        }
+        let path = &self.tab().path;
+        if path.is_dir() {
+            path.clone()
+        } else {
+            path.parent().unwrap_or(Path::new("/")).to_path_buf()
+        }
+    }
+    fn can_move_tab(&self, id: usize, cx: &App) -> bool {
+        self.modal.is_none()
+            && self.tabs.iter().find(|t| t.id == id).is_some_and(|tab| {
+                tab.terminal.as_ref().is_none_or(|t| t.read(cx).can_move())
+                    && tab.archive.as_ref().is_none_or(|t| !t.read(cx).busy())
+                    && tab.screenshots.as_ref().is_none_or(|t| !t.read(cx).busy())
+            })
+    }
+    fn detach_tab(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Tab> {
+        if !self.can_move_tab(id, cx) {
+            return None;
+        }
+        let index = self.tabs.iter().position(|t| t.id == id)?;
+        self.remember_layout();
+        let mut tab = self.tabs.remove(index);
+        // Listing results and file watchers belong to this Explorer's worker channel.
+        tab.cancel.store(true, Ordering::Relaxed);
+        tab.loading = false;
+        tab.watch = None;
+        tab.terminal_subscription = None;
+        tab.subscriptions.clear();
+        if self.tabs.is_empty() {
+            self.tabs.push(Tab::new(self.next_tab, session::home()));
+            self.next_tab += 1;
+        }
+        self.active = self
+            .active
+            .saturating_sub(usize::from(index < self.active))
+            .min(self.tabs.len() - 1);
+        self.restore_layout();
+        self.switch_tab(self.active, window, cx);
+        cx.notify();
+        Some(tab)
+    }
+    fn attach_tab(&mut self, mut tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        // IDs are local to a pane; never keep a source ID in destination subscriptions.
+        tab.id = self.next_tab;
+        self.next_tab += 1;
+        tab.cancel = Arc::new(AtomicBool::new(false));
+        if let Some(terminal) = &tab.terminal {
+            terminal.update(cx, |t, cx| t.rebind(window, cx));
+        }
+        if let Some(archive) = &tab.archive {
+            archive.update(cx, |t, cx| t.rebind(window, cx));
+        }
+        if let Some(duplicates) = &tab.duplicates {
+            duplicates.update(cx, |t, cx| t.rebind(window, cx));
+        }
+        if let Some(storage) = &tab.storage {
+            storage.update(cx, |t, cx| t.rebind(window, cx));
+        }
+        Self::bind_tab(&mut tab, window, cx);
+        let folder = !tab.is_tool();
+        self.tabs.push(tab);
+        let index = self.tabs.len() - 1;
+        self.switch_tab(index, window, cx);
+        if folder && !self.tabs[index].loading {
+            self.load(index, self.tabs[index].recursive, cx);
+        }
+        cx.notify();
+    }
+    fn reorder_tab(&mut self, id: usize, direction: isize, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let next = index
+            .saturating_add_signed(direction)
+            .min(self.tabs.len() - 1);
+        let active_id = self.tab().id;
+        self.tabs.swap(index, next);
+        self.active = self.tabs.iter().position(|t| t.id == active_id).unwrap();
+        self.save();
+        cx.notify();
     }
     fn close_tab(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
@@ -1161,7 +1350,13 @@ impl Explorer {
             return;
         }
         if self.tabs.len() == 1 {
-            self.perform(Action::Quit, window, cx);
+            if self.pane_mode {
+                self.remove_tab(id, window, cx);
+            } else if self.workspace_child {
+                cx.emit(ExplorerEvent::CloseWindow);
+            } else {
+                self.perform(Action::Quit, window, cx);
+            }
         } else {
             self.remove_tab(id, window, cx);
         }
@@ -1949,7 +2144,10 @@ impl Explorer {
         self.close_modal(window, cx);
         self.start(job, "Working…", cx);
     }
-    fn terminal_path(&self) -> PathBuf {
+    fn terminal_path(&self, cx: &App) -> PathBuf {
+        if let Some(terminal) = &self.tab().terminal {
+            return terminal.read(cx).current_directory();
+        }
         if !self
             .menu
             .as_ref()
@@ -2212,22 +2410,12 @@ impl Explorer {
                 if idx == self.active {
                     continue;
                 }
-                let name = if tab.terminal.is_some() {
-                    format!("Terminal · {}", display_name(&tab.path))
-                } else if tab.duplicates.is_some() {
-                    "Find duplicates".into()
-                } else if tab.storage.is_some() {
-                    "Large folders".into()
-                } else if tab.screenshots.is_some() {
-                    "Screenshots".into()
-                } else {
-                    display_name(&tab.path)
-                };
+                let name = tab.title(cx);
                 items.push(PaletteItem {
                     title: format!("Switch to tab: {name}"),
                     subtitle: tab.path.to_string_lossy().into_owned(),
                     shortcut: "Tab",
-                    glyph: "folder",
+                    glyph: tab.glyph(),
                     target: PaletteTarget::SwitchTab(idx),
                 });
             }
@@ -2348,6 +2536,11 @@ impl Explorer {
             && !matches!(
                 action,
                 Action::NewTab
+                    | Action::FolderTab
+                    | Action::TerminalTab
+                    | Action::NewWindow
+                    | Action::FolderWindow
+                    | Action::TerminalWindow
                     | Action::CloseTab
                     | Action::Quit
                     | Action::Dark
@@ -2368,7 +2561,7 @@ impl Explorer {
             .as_ref()
             .is_some_and(|menu| menu.kind == MenuKind::Background);
         let terminal_path = matches!(action, Action::Terminal | Action::BuiltinTerminal)
-            .then(|| self.terminal_path());
+            .then(|| self.terminal_path(cx));
         let menu_position = self
             .menu
             .as_ref()
@@ -2634,9 +2827,19 @@ impl Explorer {
                 self.preview_path = None;
                 self.load(self.active, self.tab().recursive, cx);
             }
+            Action::FolderTab => self.new_tab(self.tab_directory(cx), window, cx),
+            Action::TerminalTab => self.terminal_tab(self.tab_directory(cx), window, cx),
+            Action::NewWindow | Action::FolderWindow | Action::TerminalWindow => {
+                let terminal = action == Action::TerminalWindow
+                    || (action == Action::NewWindow && self.tab().terminal.is_some());
+                if let Err(error) = open_workspace(Some((self.tab_directory(cx), terminal)), cx) {
+                    self.notice = Some((format!("Could not open window: {error}"), true));
+                }
+            }
             Action::NewTab => {
-                if self.tab().terminal.is_some() {
-                    self.terminal_tab(self.tab().path.clone(), window, cx);
+                if let Some(terminal) = &self.tab().terminal {
+                    let path = terminal.read(cx).current_directory();
+                    self.terminal_tab(path, window, cx);
                     return;
                 }
                 let path = if self.tab().archive.is_some() {
@@ -2966,6 +3169,41 @@ impl Explorer {
         }
         cx.notify();
     }
+    fn tab_shortcut(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        let m = key.modifiers;
+        let index = if m.control && !m.platform && !m.alt && key.key == "tab" {
+            Some(if m.shift {
+                (self.active + self.tabs.len() - 1) % self.tabs.len()
+            } else {
+                (self.active + 1) % self.tabs.len()
+            })
+        } else if m.platform && m.shift && !m.control && !m.alt {
+            match key.key.as_str() {
+                "[" | "{" => Some((self.active + self.tabs.len() - 1) % self.tabs.len()),
+                "]" | "}" => Some((self.active + 1) % self.tabs.len()),
+                _ => None,
+            }
+        } else if m.platform && m.alt && !m.control && !m.shift {
+            match key.key.as_str() {
+                "9" => Some(self.tabs.len() - 1),
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
+                    key.key.parse::<usize>().ok().map(|n| n - 1)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(index) = index {
+            // Capture before terminal/input handlers consume Tab. Modals keep focus.
+            if self.modal.is_none() {
+                self.switch_tab(index, window, cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let m = k.modifiers;
@@ -3281,17 +3519,7 @@ impl Explorer {
                     .gap_1()
                     .children(self.tabs.iter().enumerate().map(|(i, t)| {
                         let active = i == self.active;
-                        let name = if t.terminal.is_some() {
-                            format!("Terminal · {}", display_name(&t.path))
-                        } else if t.duplicates.is_some() {
-                            "Find duplicates".into()
-                        } else if t.storage.is_some() {
-                            "Large folders".into()
-                        } else if t.screenshots.is_some() {
-                            "Screenshots".into()
-                        } else {
-                            display_name(&t.path)
-                        };
+                        let name = t.title(cx);
                         let id = t.id;
                         div()
                             .id(("tab", id))
@@ -3313,7 +3541,24 @@ impl Explorer {
                                     this.switch_tab(index, window, cx);
                                 }
                             }))
-                            .child(item_icon("folder", 0xf4c249, 17.))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    if this.modal.is_none() {
+                                        cx.emit(ExplorerEvent::TabMenu(Some(id), event.position));
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(item_icon(
+                                t.glyph(),
+                                if t.glyph() == "folder" {
+                                    0xf4c249
+                                } else {
+                                    p.text
+                                },
+                                17.,
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -3342,6 +3587,26 @@ impl Explorer {
                     })),
             )
             .child(self.button(Action::NewTab, "", "plus", false, true, cx))
+            .child(
+                div()
+                    .id("new-tab-options")
+                    .debug_selector(|| "new-tab-options".into())
+                    .size(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .child(icon("chevron-down", p.text, 12.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            if this.modal.is_none() {
+                                cx.emit(ExplorerEvent::TabMenu(None, event.position));
+                            }
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
     }
     fn navigation(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
@@ -4422,16 +4687,101 @@ impl Explorer {
             None => div().into_any_element(),
         }
     }
+    fn pan_files(
+        &mut self,
+        event: &ScrollWheelEvent,
+        delta: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now = Instant::now();
+        let lines = matches!(event.delta, ScrollDelta::Lines(_));
+        if lines
+            || matches!(event.touch_phase, TouchPhase::Started)
+            || self
+                .files_scroll_gesture
+                .is_some_and(|(_, last)| now.duration_since(last) > Duration::from_millis(250))
+        {
+            self.files_scroll_gesture = None;
+            self.files_scroll_pending = Point::default();
+            self.files_scroll_touch = !lines && matches!(event.touch_phase, TouchPhase::Started);
+        }
+        if delta.x == px(0.) && delta.y == px(0.) {
+            if matches!(event.touch_phase, TouchPhase::Ended) {
+                self.files_scroll_touch = false;
+                if let Some((axis, _)) = self.files_scroll_gesture {
+                    self.files_scroll_gesture = Some((axis, now));
+                }
+            }
+            return false;
+        }
+        // Wait for meaningful initial motion before locking a touch gesture.
+        // The first tiny sample can point sideways even during a vertical swipe.
+        let intent = if self.files_scroll_touch
+            && self.files_scroll_gesture.is_none()
+            && !event.modifiers.shift
+        {
+            self.files_scroll_pending += delta;
+            if self
+                .files_scroll_pending
+                .x
+                .abs()
+                .max(self.files_scroll_pending.y.abs())
+                < px(4.)
+            {
+                if matches!(event.touch_phase, TouchPhase::Ended) {
+                    self.files_scroll_touch = false;
+                }
+                return false;
+            }
+            self.files_scroll_pending
+        } else {
+            delta
+        };
+        let preferred = if event.modifiers.shift || intent.x.abs() > intent.y.abs() {
+            FileScrollAxis::Horizontal
+        } else {
+            FileScrollAxis::Vertical
+        };
+        let axis = if event.modifiers.shift {
+            FileScrollAxis::Horizontal
+        } else {
+            self.files_scroll_gesture
+                .map_or(preferred, |(axis, _)| axis)
+        };
+        if self.files_scroll_touch || self.files_scroll_gesture.is_some() {
+            self.files_scroll_gesture = Some((axis, now));
+        }
+        if matches!(event.touch_phase, TouchPhase::Ended) {
+            self.files_scroll_touch = false;
+        }
+        if matches!(axis, FileScrollAxis::Vertical) {
+            return false;
+        }
+        let dx = if event.modifiers.shift && delta.y.abs() > delta.x.abs() {
+            delta.y
+        } else {
+            delta.x
+        };
+        let old = self.files_horizontal_scroll.offset();
+        let maximum = self.files_horizontal_scroll.max_offset().width;
+        let x = (old.x + dx).clamp(-maximum, px(0.));
+        if x != old.x || old.y != px(0.) {
+            self.files_horizontal_scroll.set_offset(point(x, px(0.)));
+            cx.notify();
+        }
+        true
+    }
     fn files(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = self.palette();
         let view = self.view();
         let grid = !view.details();
         let count = self.visible.len();
         let rows = count.div_ceil(view.columns());
+        let scroll_view = cx.entity().downgrade();
         let mut area = div()
             .id("files-area")
+            .relative()
             .overflow_hidden()
-            .overflow_x_scroll()
             .track_scroll(&self.files_horizontal_scroll)
             .debug_selector(|| "files-area".to_owned())
             .flex()
@@ -4585,7 +4935,32 @@ impl Explorer {
                         }),
                 )
             });
-        // A vertical wheel reaching the bottom must not become a horizontal pan.
+        // Keep the viewport clipped and stationary. GPUI's default nested axis
+        // scrollers otherwise apply tiny X drift even during a vertical gesture.
+        area = area.child(
+            canvas(
+                |_, window, _| {
+                    window.insert_hitbox(window.content_mask().bounds, HitboxBehavior::Normal)
+                },
+                move |_, hitbox, window, _| {
+                    let scroll_view = scroll_view.clone();
+                    let line_height = window.line_height();
+                    window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture && hitbox.should_handle_scroll(window) {
+                            let delta = event.delta.pixel_delta(line_height);
+                            let horizontal = scroll_view
+                                .update(cx, |this, cx| this.pan_files(event, delta, cx))
+                                .unwrap_or(false);
+                            if horizontal {
+                                cx.stop_propagation();
+                            }
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
         area.style().restrict_scroll_to_axis = Some(true);
         area
     }
@@ -5804,7 +6179,7 @@ impl Explorer {
             }
             Modal::Help => {
                 content=content.children([
-                ("Command palette / jump","⌘K / ⌘P"),("New / close tab","⌘T / ⌘W"),("Go to path / search","⌘L / ⌘F"),("Search subfolders","Enter in search field"),
+                ("Command palette / jump","⌘K / ⌘P"),("New / close tab","⌘T / ⌘W"),("Next / previous tab","⌃Tab / ⌃⇧Tab or ⇧⌘] / ⇧⌘["),("Jump to tab / last tab","⌥⌘1–8 / ⌥⌘9"),("Go to path / search","⌘L / ⌘F"),("Search subfolders","Enter in search field"),
                 ("Back / forward / up","⌘[ / ⌘] / ⌘↑"),("Open / Quick Look","Enter / Space"),("Copy / cut / paste","⌘C / ⌘X / ⌘V"),("Copy as path","⌥⌘C"),
                 ("New folder / rename","⇧⌘N / F2"),("Duplicate / undo","⌘D / ⌘Z"),("Move to Trash","⌘Backspace"),
                 ("Select multiple / range","⌘Click / ⇧Click"),("List / grid view","⌘1 / ⌘2"),("Hidden files / preview","⇧⌘. / ⇧⌘P"),
@@ -5964,12 +6339,28 @@ impl Render for Explorer {
             .text_size(px(13.))
             .font_family(".AppleSystemUIFont")
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::tab_shortcut))
             .on_key_down(cx.listener(Self::key))
             .on_action(cx.listener(|this, _: &crate::Quit, window, cx| {
                 this.perform(Action::Quit, window, cx)
             }))
             .on_action(cx.listener(|this, _: &crate::NewTab, window, cx| {
                 this.perform(Action::NewTab, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::NewFolderTab, window, cx| {
+                this.perform(Action::FolderTab, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::NewTerminalTab, window, cx| {
+                this.perform(Action::TerminalTab, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::NewWindow, window, cx| {
+                this.perform(Action::NewWindow, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::NewFolderWindow, window, cx| {
+                this.perform(Action::FolderWindow, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::NewTerminalWindow, window, cx| {
+                this.perform(Action::TerminalWindow, window, cx)
             }))
             .on_action(cx.listener(|this, _: &crate::NewFolder, window, cx| {
                 this.perform(Action::NewFolder, window, cx)
@@ -6180,53 +6571,163 @@ fn detail(label: &str, value: String, p: Palette) -> Div {
         .child(div().flex_1().min_w_0().child(value))
 }
 
+pub fn open_workspace(
+    initial: Option<(PathBuf, bool)>,
+    cx: &mut App,
+) -> anyhow::Result<WindowHandle<Workspace>> {
+    let bounds = Bounds::centered(None, size(px(1320.), px(840.)), cx);
+    let handle = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(1020.), px(640.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("File Explorer".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(18.), px(12.))),
+            }),
+            ..Default::default()
+        },
+        |window, cx| {
+            cx.new(|cx| {
+                if initial.is_none() {
+                    Workspace::new(window, cx)
+                } else {
+                    Workspace::with_initial(initial, window, cx)
+                }
+            })
+        },
+    )?;
+    native::set_main_window_count(cx.windows().len());
+    cx.activate(true);
+    Ok(handle)
+}
+struct TabMenu {
+    source: Entity<Explorer>,
+    id: Option<usize>,
+    position: Point<Pixels>,
+}
+#[derive(Clone, Copy)]
+enum TabCommand {
+    Create(Action),
+    Reorder(isize),
+    OtherPane,
+    NewWindow,
+    Window(WindowHandle<Workspace>, bool),
+    Close,
+}
 pub struct Workspace {
     closing: bool,
+    ending_all: bool,
     left: Entity<Explorer>,
     right: Option<Entity<Explorer>>,
     split: bool,
     notice: Option<String>,
+    tab_menu: Option<TabMenu>,
     tools_open: bool,
     tools_bounds: Option<Bounds<Pixels>>,
+    tabs_open: bool,
+    tabs_bounds: Option<Bounds<Pixels>>,
+    tabs_scroll: ScrollHandle,
 }
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_initial(None, window, cx)
+    }
+    fn with_initial(
+        initial: Option<(PathBuf, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             weak.update(cx, |workspace, cx| workspace.request_close(window, cx))
                 .unwrap_or(true)
         });
         let left = cx.new(|cx| {
-            let mut view = Explorer::new(window, cx);
+            let mut view =
+                Explorer::with_path(initial.as_ref().map(|(p, _)| p.clone()), window, cx);
             view.workspace_child = true;
+            if let Some((path, terminal)) = &initial {
+                view.settings.split = false;
+                if *terminal {
+                    let folder = view.tab().id;
+                    view.terminal_tab(path.clone(), window, cx);
+                    if view.tabs.len() > 1 {
+                        view.remove_tab(folder, window, cx);
+                    }
+                }
+            }
             view
         });
         cx.observe(&left, |_, _, cx| cx.notify()).detach();
-        let split = left.read(cx).settings.split;
+        let split = initial.is_none() && left.read(cx).settings.split;
         cx.subscribe_in(
             &left,
             window,
-            |this, _, event: &ExplorerEvent, window, cx| this.pane_event(event, window, cx),
+            |this, source, event: &ExplorerEvent, window, cx| {
+                this.pane_event(source, event, window, cx)
+            },
         )
         .detach();
         let mut workspace = Self {
             closing: false,
+            ending_all: false,
             left,
             right: None,
             split: false,
             notice: None,
+            tab_menu: None,
             tools_open: false,
             tools_bounds: None,
+            tabs_open: false,
+            tabs_bounds: None,
+            tabs_scroll: ScrollHandle::new(),
         };
         if split {
             workspace.toggle(window, cx);
         }
         workspace
     }
-    fn pane_event(&mut self, event: &ExplorerEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn pane_event(
+        &mut self,
+        source: &Entity<Explorer>,
+        event: &ExplorerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
+            ExplorerEvent::CloseWindow => {
+                if self.request_close(window, cx) {
+                    window.remove_window();
+                }
+            }
+            ExplorerEvent::TabMenu(id, position) => {
+                self.tools_open = false;
+                self.tabs_open = false;
+                self.tab_menu = Some(TabMenu {
+                    source: source.clone(),
+                    id: *id,
+                    position: *position,
+                });
+                cx.notify();
+            }
             ExplorerEvent::Split => self.toggle(window, cx),
-            ExplorerEvent::CancelClose => self.closing = false,
+            ExplorerEvent::TabChanged => {
+                self.tab_menu = None;
+                self.tabs_open = false;
+                self.tools_open = false;
+                cx.notify();
+            }
+            ExplorerEvent::CancelClose => {
+                self.closing = false;
+                self.ending_all = false;
+            }
+            ExplorerEvent::EndAllTerminals => {
+                self.ending_all = true;
+                if self.request_close(window, cx) {
+                    window.remove_window();
+                }
+            }
             ExplorerEvent::TerminalsChanged if self.closing => {
                 if self.request_close(window, cx) {
                     window.remove_window();
@@ -6262,10 +6763,41 @@ impl Workspace {
         }
         false
     }
+    fn terminal_sessions(&self, cx: &App) -> Vec<Entity<crate::terminal_window::TerminalWindow>> {
+        std::iter::once(&self.left)
+            .chain(self.right.iter())
+            .flat_map(|pane| {
+                pane.read(cx)
+                    .tabs
+                    .iter()
+                    .filter_map(|t| t.terminal.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.allow_close(cx) {
             self.closing = false;
+            self.ending_all = false;
             return false;
+        }
+        if self.ending_all {
+            let terminals = self.terminal_sessions(cx);
+            let mut waiting = false;
+            for terminal in terminals {
+                if terminal.read(cx).running() {
+                    waiting = true;
+                    terminal.update(cx, |t, cx| {
+                        t.end_for(crate::terminal_window::Pending::HostClose, cx)
+                    });
+                }
+            }
+            self.closing = waiting;
+            if !waiting {
+                self.ending_all = false;
+            }
+            cx.notify();
+            return !waiting;
         }
         if self.review_terminal(crate::terminal_window::Pending::HostClose, window, cx) {
             self.closing = true;
@@ -6325,7 +6857,9 @@ impl Workspace {
             cx.subscribe_in(
                 &right,
                 window,
-                |this, _, event: &ExplorerEvent, window, cx| this.pane_event(event, window, cx),
+                |this, source, event: &ExplorerEvent, window, cx| {
+                    this.pane_event(source, event, window, cx)
+                },
             )
             .detach();
             cx.observe(&right, |_, _, cx| cx.notify()).detach();
@@ -6368,7 +6902,9 @@ impl Workspace {
 }
 impl Workspace {
     fn run_tool(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_menu = None;
         self.tools_open = false;
+        self.tabs_open = false;
         if action == Action::Split {
             self.toggle(window, cx);
         } else {
@@ -6376,6 +6912,496 @@ impl Workspace {
             active.update(cx, |view, cx| view.perform(action, window, cx));
         }
         cx.notify();
+    }
+    fn run_tab_command(
+        &mut self,
+        command: TabCommand,
+        source: Entity<Explorer>,
+        id: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_menu = None;
+        self.tabs_open = false;
+        self.tools_open = false;
+        if self.closing || self.ending_all {
+            return;
+        }
+        if !self.split
+            && self.right.as_ref() == Some(&source)
+            && matches!(command, TabCommand::Create(_) | TabCommand::Close)
+        {
+            self.toggle(window, cx);
+        }
+        if let TabCommand::Create(action) = command {
+            source.update(cx, |pane, cx| {
+                if pane.modal.is_some() {
+                    return;
+                }
+                if let Some(id) = id {
+                    let Some(index) = pane.tabs.iter().position(|t| t.id == id) else {
+                        return;
+                    };
+                    pane.switch_tab(index, window, cx);
+                }
+                pane.perform(action, window, cx);
+            });
+        } else if let Some(id) = id {
+            match command {
+                TabCommand::Reorder(direction) => source.update(cx, |pane, cx| {
+                    if pane.can_move_tab(id, cx) {
+                        pane.reorder_tab(id, direction, cx);
+                    }
+                }),
+                TabCommand::Close => source.update(cx, |pane, cx| pane.close_tab(id, window, cx)),
+                TabCommand::OtherPane => {
+                    if !source.read(cx).can_move_tab(id, cx) {
+                        return;
+                    }
+                    if !self.split {
+                        self.toggle(window, cx);
+                    }
+                    let target = if source == self.left {
+                        self.right.clone().unwrap()
+                    } else {
+                        self.left.clone()
+                    };
+                    if target.read(cx).tabs.len() >= 64 || target.read(cx).modal.is_some() {
+                        self.notice = Some("The destination pane is busy or has 64 tabs.".into());
+                    } else if let Some(tab) =
+                        source.update(cx, |pane, cx| pane.detach_tab(id, window, cx))
+                    {
+                        target.update(cx, |pane, cx| pane.attach_tab(tab, window, cx));
+                    }
+                }
+                TabCommand::NewWindow => {
+                    if !source.read(cx).can_move_tab(id, cx) {
+                        return;
+                    }
+                    match open_workspace(Some((session::home(), false)), cx) {
+                        Ok(target) => self.move_to_window(source, id, target, true, window, cx),
+                        Err(error) => self.notice = Some(format!("Could not open window: {error}")),
+                    }
+                }
+                TabCommand::Window(target, right) => {
+                    self.move_to_window_pane(source, id, target, right, false, window, cx)
+                }
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+    fn move_to_window(
+        &mut self,
+        source: Entity<Explorer>,
+        id: usize,
+        target: WindowHandle<Workspace>,
+        replace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_to_window_pane(source, id, target, false, replace, window, cx);
+    }
+    fn move_to_window_pane(
+        &mut self,
+        source: Entity<Explorer>,
+        id: usize,
+        target: WindowHandle<Workspace>,
+        right: bool,
+        replace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = target.update(cx, |workspace, destination_window, cx| {
+            if workspace.closing || workspace.ending_all {
+                return false;
+            }
+            let destination = if right {
+                workspace.right.clone()
+            } else {
+                Some(workspace.left.clone())
+            };
+            let Some(destination) = destination else {
+                return false;
+            };
+            if destination.read(cx).tabs.len() >= 64 || destination.read(cx).modal.is_some() {
+                return false;
+            }
+            let Some(tab) = source.update(cx, |pane, cx| pane.detach_tab(id, window, cx)) else {
+                return false;
+            };
+            if right && !workspace.split {
+                workspace.toggle(destination_window, cx);
+            }
+            destination.update(cx, |pane, cx| {
+                let placeholder = replace.then(|| pane.tab().id);
+                pane.attach_tab(tab, destination_window, cx);
+                if let Some(id) = placeholder {
+                    pane.remove_tab(id, destination_window, cx);
+                }
+            });
+            workspace.tabs_open = false;
+            workspace.tools_open = false;
+            workspace.tab_menu = None;
+            destination_window.activate_window();
+            cx.notify();
+            true
+        });
+        if !matches!(result, Ok(true)) {
+            self.notice = Some("Could not move the tab. The destination may have closed, be busy, or have 64 tabs.".into());
+        }
+    }
+    fn tab_actions_menu(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+        let menu = self.tab_menu.as_ref()?;
+        let p = self.left.read(cx).palette();
+        let source = &menu.source;
+        let id = menu.id;
+        let pane = source.read(cx);
+        let movable =
+            !self.closing && !self.ending_all && id.is_some_and(|id| pane.can_move_tab(id, cx));
+        let mut items: Vec<(String, &'static str, bool, &'static str, TabCommand)> = vec![
+            (
+                "New folder tab".into(),
+                "folder",
+                true,
+                "create-folder-tab",
+                TabCommand::Create(Action::FolderTab),
+            ),
+            (
+                "New terminal tab".into(),
+                "terminal",
+                true,
+                "create-terminal-tab",
+                TabCommand::Create(Action::TerminalTab),
+            ),
+            (
+                "New folder window".into(),
+                "folder",
+                true,
+                "create-folder-window",
+                TabCommand::Create(Action::FolderWindow),
+            ),
+            (
+                "New terminal window".into(),
+                "terminal",
+                true,
+                "create-terminal-window",
+                TabCommand::Create(Action::TerminalWindow),
+            ),
+        ];
+        if let Some(id) = id {
+            let index = pane.tabs.iter().position(|t| t.id == id)?;
+            items.extend([
+                (
+                    "Move tab left".into(),
+                    "back",
+                    movable && index > 0,
+                    "tab-move-left",
+                    TabCommand::Reorder(-1),
+                ),
+                (
+                    "Move tab right".into(),
+                    "forward",
+                    movable && index + 1 < pane.tabs.len(),
+                    "tab-move-right",
+                    TabCommand::Reorder(1),
+                ),
+                (
+                    "Move to other pane".into(),
+                    "preview",
+                    movable,
+                    "tab-move-pane",
+                    TabCommand::OtherPane,
+                ),
+                (
+                    "Move to new window".into(),
+                    "folder",
+                    movable,
+                    "tab-move-new-window",
+                    TabCommand::NewWindow,
+                ),
+            ]);
+            let mut number = 0;
+            for handle in cx.windows() {
+                if handle == window.window_handle() {
+                    continue;
+                }
+                let Some(target) = handle.downcast::<Workspace>() else {
+                    continue;
+                };
+                let Ok(workspace) = target.read(cx) else {
+                    continue;
+                };
+                number += 1;
+                for (right, target_pane) in std::iter::once((false, &workspace.left))
+                    .chain(workspace.right.iter().map(|p| (true, p)))
+                {
+                    let view = target_pane.read(cx);
+                    let label = format!(
+                        "Move to window {number}{} · {}",
+                        if workspace.right.is_some() {
+                            if right { " (right)" } else { " (left)" }
+                        } else {
+                            ""
+                        },
+                        view.tab().title(cx)
+                    );
+                    items.push((
+                        label,
+                        "folder",
+                        movable
+                            && !workspace.closing
+                            && !workspace.ending_all
+                            && view.tabs.len() < 64
+                            && view.modal.is_none(),
+                        "tab-move-window",
+                        TabCommand::Window(target, right),
+                    ));
+                }
+            }
+            items.push((
+                "Close tab".into(),
+                "close",
+                true,
+                "tab-menu-close",
+                TabCommand::Close,
+            ));
+        }
+        let width = px(360.).min(window.viewport_size().width - px(16.));
+        let max_height = px(480.).min(window.viewport_size().height - px(16.));
+        let position = point(
+            menu.position
+                .x
+                .min(window.viewport_size().width - width - px(8.))
+                .max(px(8.)),
+            menu.position
+                .y
+                .min((window.viewport_size().height - max_height - px(8.)).max(px(8.))),
+        );
+        Some(
+            div()
+                .id("tab-actions-menu")
+                .debug_selector(|| "tab-actions-menu".into())
+                .absolute()
+                .left(position.x)
+                .top(position.y)
+                .w(width)
+                .max_h(max_height)
+                .overflow_y_scroll()
+                .py_1()
+                .rounded_lg()
+                .bg(rgb(p.bg))
+                .border_1()
+                .border_color(rgb(p.border))
+                .shadow_lg()
+                .occlude()
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.tab_menu = None;
+                    cx.notify();
+                }))
+                .children(items.into_iter().enumerate().map(
+                    |(index, (label, glyph, enabled, selector, command))| {
+                        let source = source.clone();
+                        div()
+                            .id(("tab-command", index))
+                            .debug_selector(move || selector.into())
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .h(px(32.))
+                            .mx_1()
+                            .px_3()
+                            .rounded_md()
+                            .text_size(px(12.))
+                            .child(icon(glyph, p.muted, 15.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_ellipsis()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(label),
+                            )
+                            .when(!enabled, |d| d.opacity(0.35))
+                            .when(enabled, |d| {
+                                d.cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(p.hover)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.run_tab_command(
+                                            command,
+                                            source.clone(),
+                                            id,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                            })
+                    },
+                ))
+                .into_any_element(),
+        )
+    }
+    fn tabs_menu(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+        if !self.tabs_open {
+            return None;
+        }
+        let p = self.left.read(cx).palette();
+        let mut rows = Vec::new();
+        let mut panes = vec![(false, self.left.clone())];
+        if let Some(right) = &self.right {
+            panes.push((true, right.clone()));
+        }
+        for (right, pane) in panes {
+            let view = pane.read(cx);
+            if self.right.is_some() {
+                rows.push(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .text_size(px(11.))
+                        .text_color(rgb(p.muted))
+                        .child(if right {
+                            if self.split {
+                                "Right pane"
+                            } else {
+                                "Right pane (hidden)"
+                            }
+                        } else {
+                            "Left pane"
+                        })
+                        .into_any_element(),
+                );
+            }
+            for (index, tab) in view.tabs.iter().enumerate() {
+                let id = tab.id;
+                let target = pane.clone();
+                let context_target = pane.clone();
+                let selected = index == view.active;
+                rows.push(
+                    div()
+                        .id((
+                            if right {
+                                "workspace-tab-right"
+                            } else {
+                                "workspace-tab-left"
+                            },
+                            id,
+                        ))
+                        .debug_selector(move || {
+                            format!(
+                                "workspace-tab-{}-{id}",
+                                if right { "right" } else { "left" }
+                            )
+                        })
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .mx_1()
+                        .px_2()
+                        .py_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(rgb(if selected { p.selected } else { p.bg }))
+                        .hover(move |style| style.bg(rgb(p.hover)))
+                        .child(item_icon(
+                            tab.glyph(),
+                            if tab.glyph() == "folder" {
+                                0xf4c249
+                            } else {
+                                p.text
+                            },
+                            17.,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_ellipsis()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(format!("{}. {}", index + 1, tab.title(cx))),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(rgb(p.muted))
+                                        .text_ellipsis()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(tab.path.to_string_lossy().into_owned()),
+                                ),
+                        )
+                        .when(selected, |d| d.child(icon("check", p.accent, 14.)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.tabs_open = false;
+                            if right && !this.split {
+                                this.toggle(window, cx);
+                            }
+                            target.update(cx, |view, cx| {
+                                if view.modal.is_none() {
+                                    if let Some(index) =
+                                        view.tabs.iter().position(|tab| tab.id == id)
+                                    {
+                                        view.switch_tab(index, window, cx);
+                                    }
+                                }
+                            });
+                            cx.notify();
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                this.tabs_open = false;
+                                this.tab_menu = Some(TabMenu {
+                                    source: context_target.clone(),
+                                    id: Some(id),
+                                    position: event.position,
+                                });
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        Some(
+            div()
+                .id("workspace-tabs-menu")
+                .debug_selector(|| "workspace-tabs-menu".into())
+                .absolute()
+                .top(px(36.))
+                .right(px(10.))
+                .w(px(380.).min(window.viewport_size().width - px(20.)))
+                .max_h(px(480.).min((window.viewport_size().height - px(48.)).max(px(80.))))
+                .overflow_y_scroll()
+                .track_scroll(&self.tabs_scroll)
+                .py_1()
+                .rounded_lg()
+                .bg(rgb(p.bg))
+                .text_color(rgb(p.text))
+                .border_1()
+                .border_color(rgb(p.border))
+                .shadow_lg()
+                .occlude()
+                .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if this
+                        .tabs_bounds
+                        .is_none_or(|bounds| !bounds.contains(&event.position))
+                    {
+                        this.tabs_open = false;
+                        cx.notify();
+                    }
+                }))
+                .children(rows)
+                .into_any_element(),
+        )
     }
     fn tools_menu(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
         if !self.tools_open {
@@ -6525,6 +7551,9 @@ impl Render for Workspace {
         let p = active.read(cx).palette();
         let dark = active.read(cx).settings.dark;
         let painter = cx.entity();
+        let tabs_painter = painter.clone();
+        let tab_count = self.left.read(cx).tabs.len()
+            + self.right.as_ref().map_or(0, |r| r.read(cx).tabs.len());
         div()
             .relative()
             .flex()
@@ -6534,8 +7563,12 @@ impl Render for Workspace {
             .text_color(rgb(p.text))
             .font_family(".AppleSystemUIFont")
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if this.tools_open && event.keystroke.key == "escape" {
+                if (this.tools_open || this.tabs_open || this.tab_menu.is_some())
+                    && event.keystroke.key == "escape"
+                {
                     this.tools_open = false;
+                    this.tabs_open = false;
+                    this.tab_menu = None;
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -6581,7 +7614,9 @@ impl Render for Workspace {
                             .child(icon("more", p.text, 17.))
                             .child("Tools")
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.tab_menu = None;
                                 this.tools_open = !this.tools_open;
+                                this.tabs_open = false;
                                 cx.notify();
                             }))
                             .child(
@@ -6590,6 +7625,40 @@ impl Render for Workspace {
                                     move |_, bounds, _, cx| {
                                         painter
                                             .update(cx, |this, _| this.tools_bounds = Some(bounds))
+                                    },
+                                )
+                                .absolute()
+                                .inset_0(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("workspace-tabs")
+                            .debug_selector(|| "workspace-tabs".into())
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .h(px(32.))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .hover(move |style| style.bg(rgb(p.hover)))
+                            .child(icon("list", p.text, 17.))
+                            .child(format!("Tabs ({tab_count})"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tab_menu = None;
+                                this.tabs_open = !this.tabs_open;
+                                this.tools_open = false;
+                                cx.notify();
+                            }))
+                            .child(
+                                canvas(
+                                    |bounds, _, _| bounds,
+                                    move |_, bounds, _, cx| {
+                                        tabs_painter
+                                            .update(cx, |this, _| this.tabs_bounds = Some(bounds))
                                     },
                                 )
                                 .absolute()
@@ -6611,6 +7680,7 @@ impl Render for Workspace {
                             .child(icon("sun", if dark { p.accent } else { p.text }, 17.))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.tools_open = false;
+                                this.tabs_open = false;
                                 this.left.update(cx, |view, cx| {
                                     view.settings.dark = !dark;
                                     view.save();
@@ -6657,6 +7727,8 @@ impl Render for Workspace {
                     }),
             )
             .when_some(self.tools_menu(window, cx), |d, menu| d.child(menu))
+            .when_some(self.tabs_menu(window, cx), |d, menu| d.child(menu))
+            .when_some(self.tab_actions_menu(window, cx), |d, menu| d.child(menu))
     }
 }
 
@@ -6707,6 +7779,7 @@ pub fn review_terminal_quit(cx: &mut App) -> Option<AnyWindowHandle> {
         let found = if let Some(w) = host.downcast::<Workspace>() {
             w.update(cx, |w, window, cx| {
                 w.closing = false;
+                w.ending_all = false;
                 w.review_terminal(crate::terminal_window::Pending::Quit, window, cx)
             })
             .unwrap_or(false)
@@ -6730,6 +7803,7 @@ pub fn clear_terminal_quit_prompts(cx: &mut App) {
         if let Some(w) = host.downcast::<Workspace>() {
             let _ = w.update(cx, |w, _, _| {
                 w.closing = false;
+                w.ending_all = false;
                 panes.push(w.left.clone());
                 panes.extend(w.right.iter().cloned());
             });
@@ -6748,4 +7822,32 @@ pub fn clear_terminal_quit_prompts(cx: &mut App) {
             }
         }
     }
+}
+
+// Application-quit bulk approval is reviewed outside window/event-handler borrows.
+pub fn end_all_terminal_quit(cx: &mut App) -> Option<AnyWindowHandle> {
+    let mut first = None;
+    for host in cx.windows() {
+        let mut terminals = Vec::new();
+        if let Some(window) = host.downcast::<Workspace>() {
+            let _ = window.update(cx, |w, _, cx| {
+                w.closing = false;
+                w.ending_all = false;
+                terminals = w.terminal_sessions(cx);
+            });
+        } else if let Some(window) = host.downcast::<Explorer>() {
+            let _ = window.update(cx, |w, _, _| {
+                terminals = w.tabs.iter().filter_map(|t| t.terminal.clone()).collect()
+            });
+        }
+        for terminal in terminals {
+            if terminal.read(cx).running() {
+                first.get_or_insert(host);
+                terminal.update(cx, |t, cx| {
+                    t.end_for(crate::terminal_window::Pending::Quit, cx)
+                });
+            }
+        }
+    }
+    first
 }

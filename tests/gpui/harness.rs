@@ -5,6 +5,11 @@ actions!(
     [
         Quit,
         NewTab,
+        NewFolderTab,
+        NewTerminalTab,
+        NewWindow,
+        NewFolderWindow,
+        NewTerminalWindow,
         NewFolder,
         CopyFiles,
         PasteFiles,

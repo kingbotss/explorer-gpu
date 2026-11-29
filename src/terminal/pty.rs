@@ -8,8 +8,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     time::{Duration, Instant},
@@ -33,8 +33,10 @@ unsafe extern "C" {
     fn ioctl(fd: c_int, request: u64, ...) -> c_int;
     fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
 }
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 const TIOCSWINSZ: u64 = 0x80087467;
 const TIOCSCTTY: u64 = 0x20007461;
+const TIOCGPGRP: u64 = 0x40047477;
 #[derive(Debug)]
 pub enum Event {
     Output(Vec<u8>),
@@ -46,10 +48,13 @@ enum Request {
     Resize(u16, u16),
 }
 pub struct Session {
+    pub id: u64,
     tx: SyncSender<Request>,
     pub events: Receiver<Event>,
     stop: Arc<AtomicBool>,
+    /// Initial directory. Use current_directory() for the active process directory.
     pub directory: PathBuf,
+    current_directory: Arc<Mutex<PathBuf>>,
     pub shell: PathBuf,
 }
 impl Session {
@@ -88,6 +93,7 @@ impl Session {
         shell: PathBuf,
     ) -> io::Result<Self> {
         let directory = Self::directory(path)?;
+        let id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         if std::env::var_os("LANG").is_none() && !cmd.get_envs().any(|(key, _)| key == "LANG") {
             cmd.env("LANG", "en_US.UTF-8");
         }
@@ -126,6 +132,10 @@ impl Session {
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .env("TERM_PROGRAM", "Explorer")
+            .env(
+                "TERM_SESSION_ID",
+                format!("explorer-{}-{id}", std::process::id()),
+            )
             .env_remove("COLUMNS")
             .env_remove("LINES")
             .stdin(Stdio::from(slave.try_clone()?))
@@ -148,14 +158,26 @@ impl Session {
         let (output, events) = mpsc::sync_channel(64);
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
-        std::thread::spawn(move || worker(master, child, requests, output, cancel));
+        let current_directory = Arc::new(Mutex::new(directory.clone()));
+        let worker_directory = current_directory.clone();
+        std::thread::spawn(move || {
+            worker(master, child, requests, output, cancel, worker_directory)
+        });
         Ok(Self {
+            id,
             tx,
             events,
             stop,
             directory,
+            current_directory,
             shell,
         })
+    }
+    pub fn current_directory(&self) -> PathBuf {
+        self.current_directory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
     pub fn write(&self, bytes: Vec<u8>) -> io::Result<()> {
         if bytes.is_empty() {
@@ -205,6 +227,7 @@ fn worker(
     requests: Receiver<Request>,
     output: SyncSender<Event>,
     stop: Arc<AtomicBool>,
+    current_directory: Arc<Mutex<PathBuf>>,
 ) {
     let mut pending: Option<Event> = None;
     let mut input = Vec::new();
@@ -212,12 +235,29 @@ fn worker(
     let mut exited = None;
     let mut end_time = None;
     let mut deferred = None;
+    let mut directory_checked = Instant::now() - Duration::from_millis(100);
     loop {
         if stop.load(Ordering::Acquire) {
             drop(master);
             finish(&mut child);
             let _ = output.try_send(Event::Exited(None));
             return;
+        }
+        if exited.is_none() && directory_checked.elapsed() >= Duration::from_millis(100) {
+            directory_checked = Instant::now();
+            let shell_pid = child.id() as i32;
+            let mut foreground = shell_pid;
+            let result = unsafe { ioctl(master.as_raw_fd(), TIOCGPGRP, &mut foreground) };
+            let directory = if result == 0 && foreground > 0 && foreground != shell_pid {
+                super::directory::process_directory(foreground)
+                    .or_else(|_| super::directory::process_directory(shell_pid))
+            } else {
+                super::directory::process_directory(shell_pid)
+            };
+            if let Ok(directory) = directory {
+                // Only the short path assignment holds the mutex, not the kernel query.
+                *current_directory.lock().unwrap_or_else(|e| e.into_inner()) = directory;
+            }
         }
         for _ in 0..32 {
             let request = deferred.take().or_else(|| requests.try_recv().ok());
@@ -402,8 +442,17 @@ mod tests {
     #[test]
     fn independent_sessions_do_not_share_input_or_output() {
         let f = Fixture::new();
-        let a = start(&f.0, "IFS= read -r line; printf 'A:%s' \"$line\"");
-        let b = start(&f.0, "IFS= read -r line; printf 'B:%s' \"$line\"");
+        let a = start(
+            &f.0,
+            "IFS= read -r line; printf 'A:%s:ID=%s' \"$line\" \"$TERM_SESSION_ID\"",
+        );
+        let b = start(
+            &f.0,
+            "IFS= read -r line; printf 'B:%s:ID=%s' \"$line\" \"$TERM_SESSION_ID\"",
+        );
+        assert_ne!(a.id, b.id);
+        let a_id = format!("ID=explorer-{}-{}", std::process::id(), a.id);
+        let b_id = format!("ID=explorer-{}-{}", std::process::id(), b.id);
         a.write(b"one\r".to_vec()).unwrap();
         b.write(b"two\r".to_vec()).unwrap();
         let (a, _) = collect(&a);
@@ -411,6 +460,9 @@ mod tests {
         let a = String::from_utf8_lossy(&a);
         let b = String::from_utf8_lossy(&b);
         assert!(a.contains("A:one"));
+        assert!(a.contains(&a_id));
+        assert!(!a.contains(&b_id));
+        assert!(b.contains(&b_id));
         assert!(!a.contains("two"));
         assert!(b.contains("B:two"));
     }
@@ -506,5 +558,98 @@ mod tests {
         let (out, _) = collect(&session);
         assert!(now.elapsed() < Duration::from_secs(2));
         assert!(out.len() <= 2 * 1024 * 1024);
+    }
+    fn wait_directory(session: &Session, path: &Path) {
+        let end = Instant::now() + Duration::from_secs(4);
+        while session.current_directory() != path {
+            assert!(
+                Instant::now() < end,
+                "cwd {:?} did not reach {path:?}",
+                session.current_directory()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    fn wait_output(session: &Session, marker: &str) {
+        let mut text = String::new();
+        let end = Instant::now() + Duration::from_secs(4);
+        loop {
+            if let Ok(Event::Output(bytes)) = session.events.recv_timeout(Duration::from_millis(30))
+            {
+                text.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            if text.contains(marker) {
+                return;
+            }
+            assert!(Instant::now() < end, "Missing {marker:?}: {text:?}");
+        }
+    }
+    fn interactive(root: &Path, program: &str, args: &[&str], target: &Path) -> Session {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .env("ENV", "/dev/null")
+            .env("HISTFILE", "/dev/null")
+            .env("BASH_ENV", "/dev/null")
+            .env("ZDOTDIR", root)
+            .env("PS1", "OUTER_READY> ")
+            .env("TARGET", target);
+        Session::spawn_program(root, 80, 24, command).unwrap()
+    }
+    #[test]
+    fn working_directory_follows_cd_in_sh_bash_and_zsh_without_restarting_session() {
+        let f = Fixture::new();
+        let target = f.0.join("folder ' $ 你好");
+        std::fs::create_dir(&target).unwrap();
+        let expected = std::fs::canonicalize(&target).unwrap();
+        assert_eq!(
+            super::super::directory::process_directory(std::process::id() as i32).unwrap(),
+            std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap()
+        );
+        for (program, args) in [
+            ("/bin/sh", vec!["-i"]),
+            ("/bin/bash", vec!["--noprofile", "--norc", "-i"]),
+            ("/bin/zsh", vec!["-f", "-i"]),
+        ] {
+            let session = interactive(&f.0, program, &args, &target);
+            let id = session.id;
+            session.write(b"export CWD_KEEP=retained; cd \"$TARGET\" && printf 'CWD_%s\\n' \"$CWD_KEEP\"\r".to_vec()).unwrap();
+            wait_output(&session, "CWD_retained");
+            wait_directory(&session, &expected);
+            assert_eq!(session.id, id);
+            session.close();
+            collect(&session);
+        }
+    }
+    #[test]
+    fn working_directory_follows_nested_foreground_shell_and_returns_to_parent() {
+        let f = Fixture::new();
+        let target = f.0.join("nested shell");
+        std::fs::create_dir(&target).unwrap();
+        let session = interactive(&f.0, "/bin/sh", &["-i"], &target);
+        wait_output(&session, "OUTER_READY>");
+        session
+            .write(b"PS1=INNER_'READY> ' /bin/sh -i\r".to_vec())
+            .unwrap();
+        wait_output(&session, "INNER_READY>");
+        session.write(b"cd \"$TARGET\"\r".to_vec()).unwrap();
+        wait_directory(&session, &std::fs::canonicalize(target).unwrap());
+        session.write(b"exit\r".to_vec()).unwrap();
+        wait_directory(&session, &std::fs::canonicalize(&f.0).unwrap());
+        session.close();
+        collect(&session);
+    }
+    #[test]
+    fn working_directory_follows_folder_rename_while_shell_is_idle() {
+        let f = Fixture::new();
+        let old = f.0.join("before");
+        let new = f.0.join("after");
+        std::fs::create_dir(&old).unwrap();
+        let session = interactive(&old, "/bin/sh", &["-i"], &old);
+        wait_output(&session, "OUTER_READY>");
+        std::fs::rename(&old, &new).unwrap();
+        wait_directory(&session, &std::fs::canonicalize(new).unwrap());
+        session.close();
+        collect(&session);
     }
 }

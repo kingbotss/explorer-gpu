@@ -21,6 +21,8 @@ pub(crate) enum Pending {
 }
 pub(crate) enum TerminalEvent {
     New(PathBuf),
+    DirectoryChanged(PathBuf),
+    EndAll,
     Close,
     Changed,
     Cancelled,
@@ -41,7 +43,9 @@ struct Frame {
 }
 pub(crate) struct TerminalWindow {
     embedded: bool,
+    poll_task: Task<()>,
     session: Session,
+    directory: PathBuf,
     screen: Screen,
     alive: bool,
     ending: bool,
@@ -85,8 +89,14 @@ pub fn create(
 }
 
 impl TerminalWindow {
+    pub(crate) fn session_id(&self) -> u64 {
+        self.session.id
+    }
     pub(crate) fn directory(&self) -> &Path {
-        &self.session.directory
+        &self.directory
+    }
+    pub(crate) fn current_directory(&self) -> PathBuf {
+        self.session.current_directory()
     }
     pub(crate) fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
@@ -96,7 +106,10 @@ impl TerminalWindow {
     }
     pub(crate) fn request_close(&mut self, reason: Pending, cx: &mut Context<Self>) {
         if self.alive {
-            if self.pending.is_none() || reason == Pending::Quit {
+            if self.pending.is_none()
+                || reason == Pending::Quit
+                || (reason == Pending::HostClose && self.pending == Some(Pending::Close))
+            {
                 self.pending = Some(reason);
             }
             cx.notify();
@@ -140,21 +153,13 @@ impl TerminalWindow {
                 .unwrap_or(true)
             });
         }
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                Timer::after(Duration::from_millis(20)).await;
-                if this
-                    .update_in(cx, |this, window, cx| this.poll(window, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
+        let poll_task = Self::poll_task(window, cx);
+        let directory = session.current_directory();
         Self {
             embedded,
+            poll_task,
             session,
+            directory,
             screen: Screen::new(100, 30),
             alive: true,
             ending: false,
@@ -176,9 +181,41 @@ impl TerminalWindow {
             last_blink: Instant::now(),
         }
     }
+    pub(crate) fn can_move(&self) -> bool {
+        self.pending.is_none() && !self.ending
+    }
+    pub(crate) fn rebind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Dropping the old task cancels its source-window polling. The PTY stays intact.
+        self.poll_task = Self::poll_task(window, cx);
+        self.bounds = None;
+        self.dragging = false;
+        self.scroll_drag = false;
+        self.composition = Text::default();
+        cx.notify();
+    }
+    fn poll_task(window: &Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                Timer::after(Duration::from_millis(20)).await;
+                if this
+                    .update_in(cx, |this, window, cx| this.poll(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    }
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let was_alive = self.alive;
-        let mut changed = false;
+        let directory = self.session.current_directory();
+        let mut changed = directory != self.directory;
+        if changed {
+            self.directory = directory.clone();
+            if self.embedded {
+                cx.emit(TerminalEvent::DirectoryChanged(directory));
+            }
+        }
         let mut count = 0;
         let before = self.screen.scrolled;
         loop {
@@ -292,13 +329,34 @@ impl TerminalWindow {
         }
     }
     fn end(&mut self, cx: &mut Context<Self>) {
-        if self.alive {
+        if self.alive && !self.ending && self.pending.is_some() {
             self.ending = true;
             self.session.close();
             cx.notify();
         }
     }
+    pub(crate) fn end_for(&mut self, reason: Pending, cx: &mut Context<Self>) {
+        if self.alive {
+            if self.pending != Some(Pending::Quit) {
+                self.pending = Some(reason);
+            }
+            self.end(cx);
+        }
+    }
+    fn end_all(&mut self, cx: &mut Context<Self>) {
+        if self.ending || !self.alive {
+            return;
+        }
+        match self.pending {
+            Some(Pending::Quit) => crate::editor_quit::end_all_terminals(),
+            Some(Pending::HostClose) if self.embedded => cx.emit(TerminalEvent::EndAll),
+            _ => {}
+        }
+    }
     fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.ending || self.pending.is_none() {
+            return;
+        }
         if self.pending == Some(Pending::Quit) {
             crate::editor_quit::cancel_review();
         }
@@ -327,7 +385,7 @@ impl TerminalWindow {
                 "w" => self.close(window, cx),
                 "q" => cx.quit(),
                 "n" => {
-                    cx.emit(TerminalEvent::New(self.session.directory.clone()));
+                    cx.emit(TerminalEvent::New(self.session.current_directory()));
                 }
                 "a" => {
                     self.selection =
@@ -712,7 +770,7 @@ impl Render for TerminalWindow {
             window.set_window_title(&format!(
                 "{} — Explorer Terminal",
                 if self.screen.title.is_empty() {
-                    self.session.directory.to_string_lossy().into_owned()
+                    self.directory.to_string_lossy().into_owned()
                 } else {
                     self.screen.title.clone()
                 }
@@ -724,14 +782,16 @@ impl Render for TerminalWindow {
             "Ending session…".into()
         } else if self.alive {
             format!(
-                "{} · {} × {}",
+                "Session #{} · {} · {} × {}",
+                self.session.id,
                 self.session.shell.display(),
                 self.screen.cols,
                 self.screen.rows
             )
         } else {
             format!(
-                "Session exited{}",
+                "Session #{} exited{}",
+                self.session.id,
                 self.exit.map(|n| format!(" ({n})")).unwrap_or_default()
             )
         };
@@ -762,7 +822,7 @@ impl Render for TerminalWindow {
                     .child(
                         Self::button("terminal-new-tab", "New terminal tab").on_click(cx.listener(
                             |this, _, _, cx| {
-                                cx.emit(TerminalEvent::New(this.session.directory.clone()));
+                                cx.emit(TerminalEvent::New(this.session.current_directory()));
                             },
                         )),
                     )
@@ -792,7 +852,7 @@ impl Render for TerminalWindow {
                             .text_ellipsis()
                             .whitespace_nowrap()
                             .text_size(px(10.))
-                            .child(self.session.directory.to_string_lossy().into_owned()),
+                            .child(self.directory.to_string_lossy().into_owned()),
                     ),
             )
             .child(
@@ -974,26 +1034,32 @@ impl Render for TerminalWindow {
                         .bg(rgba(0x00000088))
                         .child(
                             div()
-                                .w(px(360.))
+                                .w(px(if pending==Pending::Close {360.} else {480.}))
+                                .max_w(relative(0.95))
                                 .p_5()
                                 .rounded_lg()
                                 .bg(rgb(0x292d33))
                                 .text_size(px(13.))
-                                .child(if pending == Pending::Quit {
-                                    "End this terminal session and quit?"
-                                } else {
-                                    "End this terminal session?"
+                                .child(match pending {
+                                    Pending::Quit => "End terminal sessions and quit Explorer?",
+                                    Pending::HostClose => "End terminal sessions and close this window?",
+                                    Pending::Close => "End this terminal session?",
                                 })
                                 .child(
                                     div()
                                         .mt_2()
                                         .text_size(px(11.))
-                                        .child("Running commands may be interrupted."),
+                                        .child(match pending {
+                                            Pending::Quit => "End all stops shell sessions in every Explorer window. Running commands may be interrupted.",
+                                            Pending::HostClose => "End all stops shell sessions in both panes of this window, including hidden tabs. Running commands may be interrupted.",
+                                            Pending::Close => "Running commands may be interrupted.",
+                                        }),
                                 )
                                 .child(
                                     div()
                                         .mt_4()
                                         .flex()
+                                        .flex_wrap()
                                         .gap_3()
                                         .child(
                                             Self::button(
@@ -1006,6 +1072,10 @@ impl Render for TerminalWindow {
                                             )
                                             .on_click(cx.listener(|this, _, _, cx| this.end(cx))),
                                         )
+                                        .when(!self.ending && pending!=Pending::Close, |d| {
+                                            d.child(Self::button("terminal-end-all", if pending==Pending::Quit {"End all sessions and quit"} else {"End all sessions and close"})
+                                                .on_click(cx.listener(|this,_,_,cx|this.end_all(cx))))
+                                        })
                                         .when(!self.ending, |d| {
                                             d.child(
                                                 Self::button("terminal-cancel-close", "Cancel")
@@ -1021,21 +1091,34 @@ impl Render for TerminalWindow {
     }
 }
 pub fn review_quit(cx: &mut App) -> Option<AnyWindowHandle> {
-    if let Some(host) = crate::app::review_terminal_quit(cx) {
-        return Some(host);
+    let all = crate::editor_quit::ending_all_terminals();
+    let mut first = if all {
+        crate::app::end_all_terminal_quit(cx)
+    } else {
+        crate::app::review_terminal_quit(cx)
+    };
+    if !all && first.is_some() {
+        return first;
     }
     for any in cx.windows() {
         if let Some(window) = any.downcast::<TerminalWindow>() {
             if window.read(cx).is_ok_and(|t| t.alive) {
                 let _ = window.update(cx, |t, _, cx| {
-                    t.pending = Some(Pending::Quit);
-                    cx.notify();
+                    if all {
+                        t.end_for(Pending::Quit, cx);
+                    } else {
+                        t.pending = Some(Pending::Quit);
+                        cx.notify();
+                    }
                 });
-                return Some(any);
+                first.get_or_insert(any);
+                if !all {
+                    break;
+                }
             }
         }
     }
-    None
+    first
 }
 pub fn clear_quit_prompts(cx: &mut App) {
     crate::app::clear_terminal_quit_prompts(cx);

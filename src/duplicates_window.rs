@@ -77,18 +77,28 @@ pub(crate) struct Duplicates {
     _subscriptions: Vec<Subscription>,
 }
 impl Duplicates {
+    pub(crate) fn rebind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._subscriptions = vec![Self::subscribe_filter(&self.filter, window, cx)];
+    }
+    fn subscribe_filter(
+        filter: &Entity<Input>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(filter, window, |this, _, event, window, cx| match event {
+            InputEvent::Changed => this.filter_groups(cx),
+            InputEvent::Cancel => {
+                this.filter.update(cx, |input, cx| input.set("", cx));
+                this.filter_groups(cx);
+                this.focus.focus(window);
+            }
+            InputEvent::Submit => this.focus.focus(window),
+        })
+    }
+
     pub(crate) fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| Input::new("Filter results by name, path, or checksum…", cx));
-        let subscription =
-            cx.subscribe_in(&filter, window, |this, _, event, window, cx| match event {
-                InputEvent::Changed => this.filter_groups(cx),
-                InputEvent::Cancel => {
-                    this.filter.update(cx, |input, cx| input.set("", cx));
-                    this.filter_groups(cx);
-                    this.focus.focus(window);
-                }
-                InputEvent::Submit => this.focus.focus(window),
-            });
+        let subscription = Self::subscribe_filter(&filter, window, cx);
         let view = Self {
             dark: false,
             root,

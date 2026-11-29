@@ -1151,6 +1151,12 @@ impl Explorer {
                         use crate::terminal_window::TerminalEvent;
                         match event {
                             TerminalEvent::New(path) => this.terminal_tab(path.clone(), window, cx),
+                            TerminalEvent::DirectoryChanged(path) => {
+                                if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
+                                    tab.path = path.clone();
+                                    cx.notify();
+                                }
+                            }
                             TerminalEvent::Close => {
                                 this.remove_tab(id, window, cx);
                                 cx.emit(ExplorerEvent::TerminalsChanged);
@@ -1983,7 +1989,10 @@ impl Explorer {
         self.close_modal(window, cx);
         self.start(job, "Working…", cx);
     }
-    fn terminal_path(&self) -> PathBuf {
+    fn terminal_path(&self, cx: &App) -> PathBuf {
+        if let Some(terminal) = &self.tab().terminal {
+            return terminal.read(cx).current_directory();
+        }
         if !self
             .menu
             .as_ref()
@@ -2392,7 +2401,7 @@ impl Explorer {
             .as_ref()
             .is_some_and(|menu| menu.kind == MenuKind::Background);
         let terminal_path = matches!(action, Action::Terminal | Action::BuiltinTerminal)
-            .then(|| self.terminal_path());
+            .then(|| self.terminal_path(cx));
         let menu_position = self
             .menu
             .as_ref()
@@ -2659,8 +2668,9 @@ impl Explorer {
                 self.load(self.active, self.tab().recursive, cx);
             }
             Action::NewTab => {
-                if self.tab().terminal.is_some() {
-                    self.terminal_tab(self.tab().path.clone(), window, cx);
+                if let Some(terminal) = &self.tab().terminal {
+                    let path = terminal.read(cx).current_directory();
+                    self.terminal_tab(path, window, cx);
                     return;
                 }
                 let path = if self.tab().archive.is_some() {

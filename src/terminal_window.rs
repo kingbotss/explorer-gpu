@@ -21,6 +21,7 @@ pub(crate) enum Pending {
 }
 pub(crate) enum TerminalEvent {
     New(PathBuf),
+    DirectoryChanged(PathBuf),
     Close,
     Changed,
     Cancelled,
@@ -42,6 +43,7 @@ struct Frame {
 pub(crate) struct TerminalWindow {
     embedded: bool,
     session: Session,
+    directory: PathBuf,
     screen: Screen,
     alive: bool,
     ending: bool,
@@ -89,7 +91,10 @@ impl TerminalWindow {
         self.session.id
     }
     pub(crate) fn directory(&self) -> &Path {
-        &self.session.directory
+        &self.directory
+    }
+    pub(crate) fn current_directory(&self) -> PathBuf {
+        self.session.current_directory()
     }
     pub(crate) fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
@@ -155,9 +160,11 @@ impl TerminalWindow {
             }
         })
         .detach();
+        let directory = session.current_directory();
         Self {
             embedded,
             session,
+            directory,
             screen: Screen::new(100, 30),
             alive: true,
             ending: false,
@@ -181,7 +188,14 @@ impl TerminalWindow {
     }
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let was_alive = self.alive;
-        let mut changed = false;
+        let directory = self.session.current_directory();
+        let mut changed = directory != self.directory;
+        if changed {
+            self.directory = directory.clone();
+            if self.embedded {
+                cx.emit(TerminalEvent::DirectoryChanged(directory));
+            }
+        }
         let mut count = 0;
         let before = self.screen.scrolled;
         loop {
@@ -330,7 +344,7 @@ impl TerminalWindow {
                 "w" => self.close(window, cx),
                 "q" => cx.quit(),
                 "n" => {
-                    cx.emit(TerminalEvent::New(self.session.directory.clone()));
+                    cx.emit(TerminalEvent::New(self.session.current_directory()));
                 }
                 "a" => {
                     self.selection =
@@ -715,7 +729,7 @@ impl Render for TerminalWindow {
             window.set_window_title(&format!(
                 "{} — Explorer Terminal",
                 if self.screen.title.is_empty() {
-                    self.session.directory.to_string_lossy().into_owned()
+                    self.directory.to_string_lossy().into_owned()
                 } else {
                     self.screen.title.clone()
                 }
@@ -767,7 +781,7 @@ impl Render for TerminalWindow {
                     .child(
                         Self::button("terminal-new-tab", "New terminal tab").on_click(cx.listener(
                             |this, _, _, cx| {
-                                cx.emit(TerminalEvent::New(this.session.directory.clone()));
+                                cx.emit(TerminalEvent::New(this.session.current_directory()));
                             },
                         )),
                     )
@@ -797,7 +811,7 @@ impl Render for TerminalWindow {
                             .text_ellipsis()
                             .whitespace_nowrap()
                             .text_size(px(10.))
-                            .child(self.session.directory.to_string_lossy().into_owned()),
+                            .child(self.directory.to_string_lossy().into_owned()),
                     ),
             )
             .child(

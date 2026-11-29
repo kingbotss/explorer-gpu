@@ -528,7 +528,7 @@ fn terminal_remains_available_for_selected_folder_and_background(cx: &mut TestAp
     });
     f.point("menu-terminal");
     f.visual
-        .read(|cx| assert_eq!(f.view.read(cx).terminal_path(), f.expected));
+        .read(|cx| assert_eq!(f.view.read(cx).terminal_path(cx), f.expected));
     f.visual.simulate_keystrokes("escape");
     let b = f.visual.debug_bounds("files-area").unwrap();
     f.visual.simulate_event(MouseDownEvent {
@@ -540,7 +540,7 @@ fn terminal_remains_available_for_selected_folder_and_background(cx: &mut TestAp
     });
     f.point("menu-terminal");
     f.visual
-        .read(|cx| assert_eq!(f.view.read(cx).terminal_path(), f.path));
+        .read(|cx| assert_eq!(f.view.read(cx).terminal_path(cx), f.path));
 }
 #[gpui::test]
 fn list_synthetic_double_click_opens(cx: &mut TestAppContext) {
@@ -2471,4 +2471,63 @@ fn tab_shortcuts_and_tabs_menu_target_the_correct_split_pane(cx: &mut TestAppCon
         assert_eq!(w.left.read(cx).active, 0);
     });
     visual.update(|window, _| window.remove_window());
+}
+
+#[gpui::test]
+fn cd_updates_tab_metadata_and_new_terminal_targets_without_changing_other_sessions(
+    cx: &mut TestAppContext,
+) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let (a, b) = f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.perform(super::Action::BuiltinTerminal, window, cx);
+            let a = v.tab().terminal.clone().unwrap();
+            v.perform(super::Action::NewTab, window, cx);
+            let b = v.tab().terminal.clone().unwrap();
+            v.switch_tab(1, window, cx);
+            a.update(cx, |t, cx| {
+                t.test_send("cd folder && printf 'CD_%s\\n' READY\r", cx)
+            });
+            (a, b)
+        })
+    });
+    let id = f.visual.read(|cx| a.read(cx).session_id());
+    wait_terminal_output(&mut f, &a, "CD_READY");
+    let expected = std::fs::canonicalize(&f.expected).unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        f.visual
+            .update(|window, cx| a.update(cx, |t, cx| t.test_poll(window, cx)));
+        f.visual.run_until_parked();
+        if f.visual.read(|cx| view.read(cx).tabs[1].path == expected) {
+            break;
+        }
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    f.visual.read(|cx| {
+        assert!(view.read(cx).tabs[1].title(cx).contains("folder"));
+        assert_eq!(a.read(cx).session_id(), id);
+        assert_eq!(
+            b.read(cx).directory(),
+            std::fs::canonicalize(&f.path).unwrap()
+        );
+    });
+    for control in ["cmd-t", "cmd-n", "button"] {
+        f.visual
+            .update(|window, cx| view.update(cx, |v, cx| v.switch_tab(1, window, cx)));
+        if control == "button" {
+            let p = f.point("terminal-new-tab");
+            f.click(p, Modifiers::none(), 1, false);
+        } else {
+            f.visual.simulate_keystrokes(control);
+        }
+        f.visual.read(|cx| {
+            let v = view.read(cx);
+            let new = v.tab().terminal.as_ref().unwrap().read(cx);
+            assert_eq!(new.directory(), expected);
+            assert_ne!(new.session_id(), id);
+        });
+    }
 }

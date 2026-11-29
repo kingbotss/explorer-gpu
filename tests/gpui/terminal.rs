@@ -290,3 +290,32 @@ impl TerminalWindow {
         self.cancel(cx);
     }
 }
+
+#[gpui::test]
+fn cd_updates_terminal_path_without_replacing_shell_or_losing_environment(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx);
+    let target = f.root.join("folder with spaces 你好");
+    std::fs::create_dir(&target).unwrap();
+    let view = f.view.clone();
+    let id = f.visual.read(|cx| view.read(cx).session_id());
+    f.input(
+        "export CWD_KEEP=retained; cd 'folder with spaces 你好'; printf 'CWD_%s\\n' \"$CWD_KEEP\"",
+    );
+    f.visual.simulate_keystrokes("enter");
+    f.wait_text("CWD_retained");
+    let expected = std::fs::canonicalize(target).unwrap();
+    let end = Instant::now() + Duration::from_secs(3);
+    loop {
+        f.visual
+            .update(|window, cx| view.update(cx, |t, cx| t.poll(window, cx)));
+        if f.visual.read(|cx| view.read(cx).directory() == expected) {
+            break;
+        }
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    f.visual.read(|cx| {
+        assert_eq!(view.read(cx).session_id(), id);
+        assert!(view.read(cx).running());
+    });
+}

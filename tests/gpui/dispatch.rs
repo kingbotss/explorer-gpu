@@ -1,4 +1,5 @@
 use super::{Entry, Explorer, Modal, Session, Sort, Tab};
+use explorer::views::{Column, Group, View};
 use gpui::{
     AppContext, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
     TestAppContext, VisualTestContext, point, px,
@@ -1383,4 +1384,900 @@ fn duplicate_finder_opens_from_tools_within_the_existing_application(cx: &mut Te
         assert_eq!(left.read(cx).tabs.len(), 1);
         assert!(left.read(cx).tab().duplicates.is_none());
     });
+}
+#[gpui::test]
+fn command_palette_and_storage_analyzer_tab_open_cleanly(cx: &mut TestAppContext) {
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let workspace = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    visual.run_until_parked();
+    let left = visual.read(|cx| workspace.read(cx).left.clone());
+    visual.simulate_keystrokes("cmd-k");
+    assert!(visual.debug_bounds("command-palette-input").is_some());
+    assert!(visual.debug_bounds("palette-item-0").is_some());
+    visual.simulate_keystrokes("escape");
+    // GPUI 0.2.2 can retain debug bounds after an element disappears.
+    visual.read(|cx| assert!(left.read(cx).modal.is_none()));
+
+    let tools = visual.debug_bounds("workspace-tools").unwrap();
+    visual.simulate_click(tools.center(), Modifiers::default());
+    let item = visual.debug_bounds("find-large-folders").unwrap();
+    visual.simulate_click(item.center(), Modifiers::default());
+    visual.read(|cx| {
+        let left = left.read(cx);
+        assert_eq!(left.tabs.len(), 2);
+        assert!(left.tab().storage.is_some());
+        assert_eq!(left.settings.tabs.len(), 1);
+    });
+    assert!(visual.debug_bounds("storage-depth-10").is_some());
+    visual.simulate_keystrokes("cmd-w");
+    visual.read(|cx| {
+        assert_eq!(left.read(cx).tabs.len(), 1);
+        assert!(left.read(cx).tab().storage.is_none());
+    });
+}
+
+fn scroll_fixture(cx: &mut TestAppContext) -> Fixture {
+    let mut f = Fixture::new(cx, false, false);
+    let names: Vec<_> = (0..240).map(|i| format!("file-{i:03}.txt")).collect();
+    let refs: Vec<_> = names.iter().map(String::as_str).collect();
+    let entries = file_entries(&f.path, &refs);
+    let view = f.view.clone();
+    f.visual.simulate_resize(gpui::size(px(1020.), px(640.)));
+    f.visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.settings.preview = false;
+            view.columns = [400., 300., 160., 140.];
+            view.tab_mut().entries = entries;
+            view.rebuild(cx);
+            view.focus.focus(window);
+        })
+    });
+    f.visual.run_until_parked();
+    f
+}
+fn wheel(f: &mut Fixture, delta: gpui::ScrollDelta) {
+    let bounds = f.visual.debug_bounds("files-area").unwrap();
+    let position = point(bounds.left() + px(80.), bounds.top() + px(100.));
+    f.visual
+        .simulate_mouse_move(position, None, Modifiers::default());
+    f.visual.simulate_event(gpui::ScrollWheelEvent {
+        position,
+        delta,
+        ..Default::default()
+    });
+    f.visual.run_until_parked();
+}
+#[gpui::test]
+fn vertical_scrolling_at_list_bottom_does_not_move_columns_sideways(cx: &mut TestAppContext) {
+    let mut f = scroll_fixture(cx);
+    let area = f.visual.debug_bounds("files-area").unwrap();
+    wheel(
+        &mut f,
+        gpui::ScrollDelta::Pixels(point(px(0.), px(-20000.))),
+    );
+    for _ in 0..3 {
+        wheel(&mut f, gpui::ScrollDelta::Pixels(point(px(0.), px(-120.))));
+    }
+    assert_eq!(f.visual.debug_bounds("files-area").unwrap(), area);
+    f.visual.read(|cx| {
+        let view = f.view.read(cx);
+        assert!(
+            view.scroll.0.borrow().base_handle.offset().y < px(-6000.),
+            "The list must actually reach the bottom: area={area:?}, offset={:?}, top={}",
+            view.files_horizontal_scroll.offset(),
+            view.scroll.logical_scroll_top_index()
+        );
+        assert_eq!(
+            view.files_horizontal_scroll.offset().x,
+            px(0.),
+            "Vertical overscroll became horizontal scrolling"
+        );
+        assert_eq!(view.files_horizontal_scroll.offset().y, px(0.));
+    });
+}
+#[gpui::test]
+fn horizontal_file_list_gestures_do_not_scroll_rows_vertically(cx: &mut TestAppContext) {
+    let mut f = scroll_fixture(cx);
+    let top = f
+        .visual
+        .read(|cx| f.view.read(cx).scroll.0.borrow().base_handle.offset().y);
+    wheel(&mut f, gpui::ScrollDelta::Pixels(point(px(-160.), px(0.))));
+    f.visual.read(|cx| {
+        let view = f.view.read(cx);
+        assert!(
+            view.files_horizontal_scroll.offset().x < px(0.),
+            "Wide columns must remain horizontally scrollable"
+        );
+        assert_eq!(
+            view.scroll.0.borrow().base_handle.offset().y,
+            top,
+            "Horizontal movement became vertical scrolling"
+        );
+    });
+}
+
+fn type_select_fixture(cx: &mut TestAppContext, grid: bool, names: &[&str]) -> Fixture {
+    let mut f = Fixture::new(cx, grid, false);
+    let entries = file_entries(&f.path, names);
+    let view = f.view.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.tab_mut().entries = entries;
+            view.rebuild(cx);
+            view.focus.focus(window);
+        })
+    });
+    f.visual.run_until_parked();
+    f
+}
+#[gpui::test]
+fn letters_select_names_repeated_letters_cycle_and_escape_keeps_the_match(cx: &mut TestAppContext) {
+    let mut f = type_select_fixture(
+        cx,
+        false,
+        &["alpha.txt", "alpine.txt", "beta.txt", "bravo.txt"],
+    );
+    f.visual.simulate_keystrokes("a l p i");
+    f.visual.read(|cx| {
+        let view = f.view.read(cx);
+        assert_eq!(view.selected(), [f.path.join("alpine.txt")]);
+        assert_eq!(view.type_ahead.prefix(), "alpi");
+        assert_eq!(view.visible.len(), 4);
+        assert!(
+            view.tab().query.is_empty(),
+            "Type-to-select must not filter the listing"
+        );
+    });
+    f.visual.simulate_keystrokes("escape");
+    f.visual.read(|cx| {
+        let view = f.view.read(cx);
+        assert_eq!(view.selected(), [f.path.join("alpine.txt")]);
+        assert!(view.type_ahead.prefix().is_empty());
+    });
+    f.visual.simulate_keystrokes("b b");
+    f.visual
+        .read(|cx| assert_eq!(f.view.read(cx).selected(), [f.path.join("bravo.txt")]));
+}
+#[gpui::test]
+fn normal_search_input_keeps_typing_text_instead_of_selecting_files(cx: &mut TestAppContext) {
+    let mut f = type_select_fixture(cx, false, &["alpha.txt", "beta.txt"]);
+    f.visual.simulate_keystrokes("a");
+    f.visual.simulate_keystrokes("cmd-f");
+    f.visual.simulate_input("beta");
+    f.visual.read(|cx| {
+        let view = f.view.read(cx);
+        assert_eq!(view.search.read(cx).value(), "beta");
+        assert_eq!(view.tab().query, "beta");
+        assert_eq!(view.visible.len(), 1);
+        assert!(view.type_ahead.prefix().is_empty());
+    });
+}
+#[gpui::test]
+fn typing_selects_and_reveals_offscreen_grid_items(cx: &mut TestAppContext) {
+    let names: Vec<_> = (0..80)
+        .map(|i| format!("file-{i:03}.txt"))
+        .chain(std::iter::once("zebra.txt".into()))
+        .collect();
+    let refs: Vec<_> = names.iter().map(String::as_str).collect();
+    let mut f = type_select_fixture(cx, true, &refs);
+    f.visual.simulate_resize(gpui::size(px(1020.), px(640.)));
+    f.visual.simulate_keystrokes("z");
+    f.visual.run_until_parked();
+    f.visual.read(|cx| {
+        let view = f.view.read(cx);
+        assert_eq!(view.selected(), [f.path.join("zebra.txt")]);
+        assert!(
+            view.scroll.0.borrow().base_handle.offset().y < px(0.),
+            "The selected grid row must scroll into view"
+        );
+        assert!(view.tab().query.is_empty());
+        assert_eq!(view.visible.len(), 81);
+    });
+}
+
+#[gpui::test]
+fn every_view_keeps_selected_folder_double_click_working(cx: &mut TestAppContext) {
+    for action in [
+        super::Action::List,
+        super::Action::Grid,
+        super::Action::ExtraLargeIcons,
+        super::Action::MediumIcons,
+        super::Action::SmallIcons,
+        super::Action::SimpleList,
+        super::Action::Tiles,
+        super::Action::Content,
+        super::Action::Compact,
+    ] {
+        let mut f = Fixture::new(cx, false, false);
+        let view = f.view.clone();
+        f.visual
+            .update(|window, cx| view.update(cx, |v, cx| v.perform(action, window, cx)));
+        f.visual.run_until_parked();
+        f.select_then_finish_sequence();
+        f.double(Modifiers::none(), true, false);
+        f.assert_open();
+    }
+}
+#[gpui::test]
+fn grouped_icons_collapse_and_type_to_select_reopens_group(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let path = f.path.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.tab_mut()
+                .entries
+                .extend(file_entries(&path, &["report.txt", "data.json"]));
+            v.perform(super::Action::Grid, window, cx);
+            v.perform(super::Action::GroupKind, window, cx);
+            assert_eq!(v.visible.len(), 3);
+            assert_eq!(v.display_rows.len(), 6);
+        })
+    });
+    f.visual.run_until_parked();
+    let position = f.point("group-header-0");
+    f.click(position, Modifiers::none(), 1, false);
+    f.visual
+        .read(|cx| assert_eq!(f.view.read(cx).collapsed.len(), 1));
+    f.visual.simulate_keystrokes("f");
+    f.visual.read(|cx| {
+        let v = f.view.read(cx);
+        assert!(v.collapsed.is_empty());
+        assert!(v.tab().selected.contains(&f.expected));
+    });
+    f.visual.simulate_keystrokes("enter");
+    f.assert_open();
+}
+#[gpui::test]
+fn reversing_groups_preserves_sort_inside_each_group(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let path = f.path.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.tab_mut().entries = file_entries(&path, &["b.txt", "a.txt", "b.json", "a.json"]);
+            v.rebuild(cx);
+            v.perform(super::Action::GroupKind, window, cx);
+            let names = |v: &Explorer| {
+                v.visible
+                    .iter()
+                    .map(|&i| v.tab().entries[i].name.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(names(v), ["a.json", "b.json", "a.txt", "b.txt"]);
+            v.perform(super::Action::GroupDirection, window, cx);
+            assert_eq!(names(v), ["a.txt", "b.txt", "a.json", "b.json"]);
+        })
+    });
+}
+#[gpui::test]
+fn column_chooser_toggles_reorders_and_restores_folder_layout(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| v.perform(super::Action::Columns, window, cx))
+    });
+    f.visual.run_until_parked();
+    let p = f.point("toggle-column-4");
+    f.click(p, Modifiers::none(), 1, false);
+    let p = f.point("toggle-column-2");
+    f.click(p, Modifiers::none(), 1, false);
+    let p = f.point("toggle-column-0");
+    f.click(p, Modifiers::none(), 1, false);
+    let p = f.point("column-up-4");
+    f.click(p, Modifiers::none(), 1, false);
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            assert_eq!(
+                v.presentation.order,
+                [
+                    Column::Name,
+                    Column::Modified,
+                    Column::Created,
+                    Column::Size
+                ]
+            );
+            v.submit_modal(window, cx);
+            v.perform(super::Action::GroupExtension, window, cx);
+        })
+    });
+    f.visual.run_until_parked();
+    let bounds = f.visual.debug_bounds("column-resize-4").unwrap();
+    let start = point(bounds.left() + px(3.), bounds.top() + px(10.));
+    f.visual
+        .simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    f.visual.simulate_mouse_move(
+        start + point(px(40.), px(0.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    f.visual.simulate_mouse_up(
+        start + point(px(40.), px(0.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    let original = f.path.clone();
+    let child = f.expected.clone();
+    f.visual.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            assert_eq!(v.presentation.widths[0], 200);
+            let old = v.presentation.clone();
+            v.navigate(child, cx);
+            v.navigate(original, cx);
+            assert_eq!(v.presentation, old);
+        })
+    });
+}
+#[gpui::test]
+fn new_view_and_group_controls_are_reachable_from_view_menu(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let position = f.point("command-View");
+    f.click(position, Modifiers::none(), 1, false);
+    let selector: &'static str =
+        Box::leak(format!("menu-action-{}", super::Action::GroupMenu as usize).into_boxed_str());
+    let bounds = f.visual.debug_bounds(selector).unwrap();
+    f.click(bounds.center(), Modifiers::none(), 1, false);
+    let selector: &'static str = Box::leak(
+        format!("menu-action-{}", super::Action::GroupExtension as usize).into_boxed_str(),
+    );
+    let bounds = f.visual.debug_bounds(selector).unwrap();
+    f.click(bounds.center(), Modifiers::none(), 1, false);
+    f.visual
+        .read(|cx| assert_eq!(f.view.read(cx).presentation.group, Group::Extension));
+    let position = f.point("command-View");
+    f.click(position, Modifiers::none(), 1, false);
+    let selector: &'static str =
+        Box::leak(format!("menu-action-{}", super::Action::Tiles as usize).into_boxed_str());
+    let bounds = f.visual.debug_bounds(selector).unwrap();
+    f.click(bounds.center(), Modifiers::none(), 1, false);
+    f.visual
+        .read(|cx| assert_eq!(f.view.read(cx).view(), View::Tiles));
+}
+#[gpui::test]
+fn open_with_dialog_lists_apps_and_another_application_picker(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let path = f.path.join("file.txt");
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.show_modal(
+                Modal::OpenWith {
+                    paths: vec![path],
+                    applications: vec![crate::native::Application {
+                        path: PathBuf::from("/Applications/Example.app"),
+                        name: "Example".into(),
+                    }],
+                },
+                "",
+                window,
+                cx,
+            )
+        })
+    });
+    f.visual.run_until_parked();
+    assert!(f.visual.debug_bounds("open-with-app-0").is_some());
+    assert!(f.visual.debug_bounds("open-with-other").is_some());
+    f.visual.simulate_keystrokes("escape");
+    f.visual.read(|cx| assert!(f.view.read(cx).modal.is_none()));
+}
+#[gpui::test]
+fn opening_archive_reuses_an_explorer_tab_and_new_tab_uses_containing_folder(
+    cx: &mut TestAppContext,
+) {
+    let mut f = Fixture::new(cx, false, false);
+    let path = f.path.join("archive.zip");
+    std::fs::write(&path, b"invalid archive").unwrap();
+    let entry = Entry::read(path.clone()).unwrap();
+    let view = f.view.clone();
+    let parent = f.path.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_entry(&entry, window, cx);
+            assert_eq!(v.tabs.len(), 2);
+            assert!(v.tab().archive.is_some());
+            assert_eq!(v.tab().path, path);
+            v.open_entry(&entry, window, cx);
+            assert_eq!(v.tabs.len(), 2);
+            v.perform(super::Action::NewTab, window, cx);
+            assert_eq!(v.tab().path, parent);
+            assert!(!v.tab().is_tool());
+        })
+    });
+}
+
+#[gpui::test]
+fn grouped_list_keeps_scroll_on_refresh_and_vertical_overscroll_stays_in_pane(
+    cx: &mut TestAppContext,
+) {
+    let mut f = scroll_fixture(cx);
+    let view = f.view.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.perform(super::Action::GroupExtension, window, cx)
+        })
+    });
+    f.visual.run_until_parked();
+    let area = f.visual.debug_bounds("files-area").unwrap();
+    wheel(
+        &mut f,
+        gpui::ScrollDelta::Pixels(point(px(0.), px(-20000.))),
+    );
+    for _ in 0..30 {
+        wheel(
+            &mut f,
+            gpui::ScrollDelta::Pixels(point(px(0.), px(-20000.))),
+        );
+    }
+    let top = f
+        .visual
+        .read(|cx| f.view.read(cx).grouped_scroll.logical_scroll_top().item_ix);
+    assert!(
+        top > 220,
+        "grouped list must actually scroll: top={top}, area={area:?}"
+    );
+    f.visual
+        .update(|_, cx| view.update(cx, |v, cx| v.rebuild(cx)));
+    f.visual.run_until_parked();
+    f.visual.read(|cx| {
+        assert_eq!(
+            f.view.read(cx).grouped_scroll.logical_scroll_top().item_ix,
+            top
+        )
+    });
+    for _ in 0..3 {
+        wheel(&mut f, gpui::ScrollDelta::Pixels(point(px(0.), px(-120.))));
+    }
+    assert_eq!(f.visual.debug_bounds("files-area").unwrap(), area);
+    f.visual
+        .read(|cx| assert_eq!(f.view.read(cx).files_horizontal_scroll.offset().x, px(0.)));
+}
+#[gpui::test]
+fn changing_view_invalidates_group_row_heights(cx: &mut TestAppContext) {
+    let mut f = scroll_fixture(cx);
+    let view = f.view.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.perform(super::Action::GroupExtension, window, cx)
+        })
+    });
+    f.visual.run_until_parked();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| v.perform(super::Action::Compact, window, cx))
+    });
+    f.visual.run_until_parked();
+    let bounds = f.visual.debug_bounds("first-file-row").unwrap();
+    assert_eq!(bounds.size.height, px(25.));
+}
+
+#[gpui::test]
+fn grouped_type_to_select_reveals_a_previously_unmeasured_last_row(cx: &mut TestAppContext) {
+    let mut f = scroll_fixture(cx);
+    let view = f.view.clone();
+    let path = f.path.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.tab_mut()
+                .entries
+                .extend(file_entries(&path, &["zebra.txt"]));
+            v.perform(super::Action::GroupExtension, window, cx);
+        })
+    });
+    f.visual.run_until_parked();
+    f.visual.simulate_keystrokes("z");
+    f.visual.read(|cx| {
+        let v = f.view.read(cx);
+        assert!(v.tab().selected.contains(&f.path.join("zebra.txt")));
+        assert!(v.grouped_scroll.logical_scroll_top().item_ix > 220);
+    });
+}
+
+#[gpui::test]
+fn screenshot_shortcut_opens_and_reuses_a_tool_tab(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    f.visual.simulate_keystrokes("alt-cmd-s");
+    f.visual.read(|cx| {
+        let v = f.view.read(cx);
+        assert_eq!(v.tabs.len(), 2);
+        assert!(v.tab().screenshots.is_some());
+        assert_eq!(v.settings.tabs, [f.path.clone()]);
+    });
+    assert!(f.visual.debug_bounds("screenshots-tool").is_some());
+    f.visual.simulate_keystrokes("alt-cmd-s");
+    f.visual
+        .read(|cx| assert_eq!(f.view.read(cx).tabs.len(), 2));
+    f.visual.simulate_keystrokes("cmd-t");
+    f.visual.read(|cx| {
+        let v = f.view.read(cx);
+        assert!(!v.tab().is_tool());
+        assert_eq!(v.tab().path, f.path);
+    });
+}
+#[gpui::test]
+fn screenshot_command_is_discoverable_in_the_palette(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.perform(super::Action::CommandPalette, window, cx);
+            v.palette_query
+                .update(cx, |input, cx| input.set("screenshots", cx));
+            let results = v.palette_items(cx);
+            assert!(results.iter().any(|r| matches!(
+                r.target,
+                super::PaletteTarget::Action(super::Action::Screenshots)
+            )));
+        })
+    });
+}
+
+#[gpui::test]
+fn batch_match_buttons_control_repeated_zeros_in_the_live_preview(cx: &mut TestAppContext) {
+    use explorer::batch::MatchScope;
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let source = f.path.join("0001200.txt");
+    std::fs::write(&source, b"original").unwrap();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.tab_mut().entries = vec![Entry::read(source.clone()).unwrap()];
+            v.rebuild(cx);
+            v.select(0, Modifiers::none(), cx);
+            v.perform(super::Action::BatchRename, window, cx);
+            v.batch_find.update(cx, |input, cx| input.set("00", cx));
+            cx.notify();
+        })
+    });
+    for (selector, scope, expected) in [
+        ("batch-match-first", MatchScope::First, "01200.txt"),
+        ("batch-match-last", MatchScope::Last, "00012.txt"),
+        ("batch-match-all", MatchScope::All, "012.txt"),
+        ("batch-match-beginning", MatchScope::Prefix, "01200.txt"),
+        ("batch-match-end", MatchScope::Suffix, "00012.txt"),
+    ] {
+        let p = f.point(selector);
+        f.click(p, Modifiers::none(), 1, false);
+        f.visual.read(|cx| {
+            let v = f.view.read(cx);
+            assert_eq!(v.batch_scope, scope);
+            let plan = v.batch_plan(cx).unwrap();
+            assert_eq!(plan.len(), 1);
+            assert_eq!(plan[0].to, f.path.join(expected));
+        });
+        assert!(source.exists());
+        assert!(!f.path.join(expected).exists());
+        assert!(f.visual.debug_bounds("rename-preview").is_some());
+    }
+}
+#[gpui::test]
+fn batch_dialog_defaults_to_one_match_without_numbering_and_resets_stale_rules(
+    cx: &mut TestAppContext,
+) {
+    use explorer::batch::MatchScope;
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.select(0, Modifiers::none(), cx);
+            v.perform(super::Action::BatchRename, window, cx);
+            assert_eq!(v.batch_scope, MatchScope::First);
+            assert_eq!(v.batch_pattern.read(cx).value(), "{name}{ext}");
+            assert!(v.batch_plan(cx).unwrap().is_empty());
+            v.batch_find.update(cx, |input, cx| input.set("00", cx));
+            v.batch_replace.update(cx, |input, cx| input.set("X", cx));
+            v.batch_scope = MatchScope::All;
+            v.close_modal(window, cx);
+            v.perform(super::Action::BatchRename, window, cx);
+            assert_eq!(v.batch_scope, MatchScope::First);
+            assert!(v.batch_find.read(cx).value().is_empty());
+            assert!(v.batch_replace.read(cx).value().is_empty());
+            assert!(v.batch_plan(cx).unwrap().is_empty());
+        })
+    });
+}
+#[gpui::test]
+fn applying_default_first_match_renames_to_the_previewed_name(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let source = f.path.join("0001200.txt");
+    let target = f.path.join("01200.txt");
+    std::fs::write(&source, b"original").unwrap();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.tab_mut().entries = vec![Entry::read(source.clone()).unwrap()];
+            v.rebuild(cx);
+            v.select(0, Modifiers::none(), cx);
+            v.perform(super::Action::BatchRename, window, cx);
+            v.batch_find.update(cx, |input, cx| input.set("00", cx));
+            assert_eq!(v.batch_plan(cx).unwrap()[0].to, target);
+            v.submit_modal(window, cx);
+            assert!(v.modal.is_none());
+        })
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let done = f.visual.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.poll(cx);
+                v.running.is_none()
+            })
+        });
+        if done {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!source.exists());
+    assert_eq!(std::fs::read(target).unwrap(), b"original");
+    assert!(!f.path.join("012.txt").exists());
+    assert!(!f.path.join("01200 001.txt").exists());
+}
+
+#[gpui::test]
+fn builtin_terminal_context_menu_opens_independent_tabs_in_selected_folder(
+    cx: &mut TestAppContext,
+) {
+    let mut f = Fixture::new(cx, false, false);
+    f.select_then_finish_sequence();
+    for _ in 0..2 {
+        let view = f.view.clone();
+        f.visual
+            .update(|window, cx| view.update(cx, |v, cx| v.switch_tab(0, window, cx)));
+        let p = f.point("first-file-row");
+        f.visual
+            .simulate_mouse_down(p, MouseButton::Right, Modifiers::none());
+        let p = f.point("menu-builtin-terminal");
+        f.click(p, Modifiers::none(), 1, false);
+        assert!(f.visual.debug_bounds("builtin-terminal").is_some());
+    }
+    cx.read(|cx| {
+        assert_eq!(cx.windows().len(), 1);
+        let v = f.view.read(cx);
+        let terminals: Vec<_> = v.tabs.iter().filter_map(|t| t.terminal.as_ref()).collect();
+        assert_eq!(terminals.len(), 2);
+        assert_ne!(terminals[0].entity_id(), terminals[1].entity_id());
+        for t in terminals {
+            assert_eq!(
+                t.read(cx).directory(),
+                std::fs::canonicalize(&f.expected).unwrap()
+            );
+        }
+    });
+}
+#[gpui::test]
+fn builtin_terminal_background_menu_uses_current_folder_even_with_a_selection(
+    cx: &mut TestAppContext,
+) {
+    let mut f = Fixture::new(cx, false, false);
+    f.select_then_finish_sequence();
+    let b = f.visual.debug_bounds("files-area").unwrap();
+    f.visual.simulate_mouse_down(
+        point(b.right() - px(10.), b.bottom() - px(10.)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    let p = f.point("menu-builtin-terminal");
+    f.click(p, Modifiers::none(), 1, false);
+    cx.read(|cx| {
+        assert_eq!(cx.windows().len(), 1);
+        let v = f.view.read(cx);
+        assert_eq!(v.tabs.len(), 2);
+        assert_eq!(
+            v.tab().terminal.as_ref().unwrap().read(cx).directory(),
+            std::fs::canonicalize(&f.path).unwrap()
+        );
+    });
+}
+#[gpui::test]
+fn terminal_tabs_preserve_shell_state_and_close_only_the_confirmed_tab(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let (first, first_id, second) = f.visual.update(|window,cx| view.update(cx, |v,cx| {
+        v.perform(super::Action::BuiltinTerminal, window,cx);
+        let first = v.tab().terminal.clone().unwrap();
+        let id = v.tab().id;
+        first.update(cx, |t,cx| t.test_send("export EXPLORER_TAB_TEST=retained; printf 'FIRST_%s\\n' \"$EXPLORER_TAB_TEST\"\r",cx));
+        v.perform(super::Action::NewTab, window,cx);
+        let second = v.tab().terminal.clone().unwrap();
+        second.update(cx, |t,cx| t.test_send("printf 'SECOND_%s\\n' \"${EXPLORER_TAB_TEST:-isolated}\"\r",cx));
+        (first,id,second)
+    }));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let ready = f.visual.update(|window, cx| {
+            first.update(cx, |t, cx| t.test_poll(window, cx));
+            second.update(cx, |t, cx| t.test_poll(window, cx));
+            first.read(cx).test_text().contains("FIRST_retained")
+                && second.read(cx).test_text().contains("SECOND_isolated")
+        });
+        if ready {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.close_tab(first_id, window, cx);
+            assert_eq!(v.tabs.len(), 3);
+            first.update(cx, |t, cx| t.test_cancel(cx));
+        })
+    });
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            assert!(first.read(cx).running());
+            v.close_tab(first_id, window, cx);
+            first.update(cx, |t, cx| t.test_end(cx));
+            v.switch_tab(2, window, cx);
+        })
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while f.visual.read(|cx| f.view.read(cx).tabs.len()) == 3 {
+        f.visual
+            .update(|window, cx| first.update(cx, |t, cx| t.test_poll(window, cx)));
+        f.visual.run_until_parked();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    cx.read(|cx| {
+        assert_eq!(cx.windows().len(), 1);
+        assert_eq!(view.read(cx).tab().terminal.as_ref().unwrap(), &second);
+        assert!(second.read(cx).running());
+    });
+}
+#[gpui::test]
+fn terminal_new_controls_add_tabs_and_closing_tabs_keeps_folder(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.perform(super::Action::BuiltinTerminal, window, cx)
+        })
+    });
+    f.visual.simulate_keystrokes("cmd-t");
+    f.visual.read(|cx| assert_eq!(view.read(cx).tabs.len(), 3));
+    f.visual.simulate_keystrokes("cmd-w");
+    let cancel = f.point("terminal-cancel-close");
+    f.click(cancel, Modifiers::none(), 1, false);
+    f.visual.read(|cx| assert_eq!(view.read(cx).tabs.len(), 3));
+    let p = f.point("terminal-new-tab");
+    f.click(p, Modifiers::none(), 1, false);
+    f.visual.read(|cx| assert_eq!(view.read(cx).tabs.len(), 4));
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            while v.tabs.len() > 1 {
+                let id = v.tab().id;
+                v.remove_tab(id, window, cx);
+            }
+            assert!(v.tab().terminal.is_none());
+        })
+    });
+    cx.read(|cx| assert_eq!(cx.windows().len(), 1));
+}
+#[gpui::test]
+fn workspace_close_reviews_terminal_tabs_and_cancel_keeps_sessions(cx: &mut TestAppContext) {
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let root = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            w.left.update(cx, |v, cx| {
+                v.perform(super::Action::BuiltinTerminal, window, cx)
+            });
+            assert!(!w.request_close(window, cx));
+            assert!(w.closing);
+            let t = w.left.read(cx).tab().terminal.clone().unwrap();
+            t.update(cx, |t, cx| t.test_cancel(cx));
+        })
+    });
+    visual.run_until_parked();
+    visual.read(|cx| {
+        assert!(!root.read(cx).closing);
+    });
+    visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            assert!(!w.request_close(window, cx));
+            let t = w.left.read(cx).tab().terminal.clone().unwrap();
+            t.update(cx, |t, cx| t.test_end(cx));
+        })
+    });
+    let t = visual.read(|cx| root.read(cx).left.read(cx).tab().terminal.clone().unwrap());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while cx.read(|cx| !cx.windows().is_empty()) {
+        if t.read_with(cx, |t, _| t.running()) {
+            visual.update(|window, cx| t.update(cx, |t, cx| t.test_poll(window, cx)));
+        }
+        visual.run_until_parked();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[gpui::test]
+fn embedded_terminal_quit_review_reveals_hidden_pane_and_cancel_preserves_sessions(
+    cx: &mut TestAppContext,
+) {
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let root = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            if !w.split {
+                w.toggle(window, cx);
+            }
+            w.right.as_ref().unwrap().update(cx, |v, cx| {
+                v.perform(super::Action::BuiltinTerminal, window, cx)
+            });
+            w.toggle(window, cx);
+            assert!(!w.split);
+        })
+    });
+    cx.update(|cx| assert!(crate::terminal_window::review_quit(cx).is_some()));
+    visual.run_until_parked();
+    visual.read(|cx| {
+        let w = root.read(cx);
+        assert!(w.split);
+        assert!(
+            w.right
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .tab()
+                .terminal
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .running()
+        );
+    });
+    assert!(visual.debug_bounds("terminal-cancel-close").is_some());
+    cx.update(crate::terminal_window::clear_quit_prompts);
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("terminal-cancel-close").is_none());
+    visual.update(|window, _| window.remove_window());
+}
+
+#[gpui::test]
+fn application_quit_reviews_every_embedded_terminal_before_termination(cx: &mut TestAppContext) {
+    use crate::editor_quit::testing as quit;
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.perform(super::Action::BuiltinTerminal, window, cx);
+            v.perform(super::Action::NewTab, window, cx);
+        })
+    });
+    cx.update(|cx| quit::install(cx));
+    assert_eq!(quit::request(), 0);
+    quit::drain();
+    let first = f
+        .visual
+        .read(|cx| view.read(cx).tab().terminal.clone().unwrap());
+    f.visual
+        .update(|_, cx| first.update(cx, |t, cx| t.test_cancel(cx)));
+    quit::drain();
+    assert!(quit::idle());
+    assert_eq!(quit::request(), 0);
+    quit::drain();
+    for _ in 0..2 {
+        assert_eq!(quit::terminated(), 0);
+        let terminal = f
+            .visual
+            .read(|cx| view.read(cx).tab().terminal.clone().unwrap());
+        assert!(f.visual.read(|cx| terminal.read(cx).running()));
+        f.visual
+            .update(|_, cx| terminal.update(cx, |t, cx| t.test_end(cx)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while f.visual.read(|cx| terminal.read(cx).running()) {
+            f.visual
+                .update(|window, cx| terminal.update(cx, |t, cx| t.test_poll(window, cx)));
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        quit::drain();
+    }
+    assert_eq!(quit::terminated(), 1);
+    cx.read(|cx| assert_eq!(cx.windows().len(), 1));
 }

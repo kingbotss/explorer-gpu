@@ -25,6 +25,7 @@ pub struct Entry {
     pub readonly: bool,
     pub mode: u32,
     pub kind: String,
+    pub content_match: Option<(usize, usize)>,
 }
 impl Entry {
     pub fn read(path: PathBuf) -> io::Result<Self> {
@@ -56,17 +57,19 @@ impl Entry {
         } else if directory {
             "Folder".into()
         } else {
-            match ext.as_str() {
-                "jpg" | "jpeg" | "png" | "heic" | "gif" | "webp" | "tiff" | "svg" => "Image".into(),
-                "mp4" | "mov" | "mkv" | "webm" => "Video".into(),
-                "mp3" | "wav" | "m4a" | "flac" | "aiff" => "Audio".into(),
-                "zip" | "tar" | "gz" | "7z" | "rar" => "Archive".into(),
-                "pdf" => "PDF document".into(),
-                "rs" | "js" | "ts" | "tsx" | "py" | "swift" | "go" | "html" | "css" | "json"
-                | "toml" | "yaml" => "Source code".into(),
-                "txt" | "md" | "log" | "csv" => "Text document".into(),
-                "" => "File".into(),
-                _ => format!("{} file", ext.to_uppercase()),
+            match crate::media::extension(&path) {
+                Some(crate::media::MediaKind::Image) => "Image".into(),
+                Some(crate::media::MediaKind::Video) => "Video".into(),
+                Some(crate::media::MediaKind::Audio) => "Audio".into(),
+                Some(crate::media::MediaKind::Pdf) => "PDF document".into(),
+                None => match ext.as_str() {
+                    "zip" | "tar" | "gz" | "7z" | "rar" => "Archive".into(),
+                    "rs" | "js" | "ts" | "tsx" | "py" | "swift" | "go" | "html" | "css"
+                    | "json" | "toml" | "yaml" => "Source code".into(),
+                    "txt" | "md" | "log" | "csv" => "Text document".into(),
+                    "" => "File".into(),
+                    _ => format!("{} file", ext.to_uppercase()),
+                },
             }
         };
         Ok(Self {
@@ -85,6 +88,7 @@ impl Entry {
             readonly: metadata.permissions().readonly(),
             mode: metadata.permissions().mode(),
             kind,
+            content_match: None,
         })
     }
     pub fn navigable(&self) -> bool {
@@ -120,6 +124,10 @@ pub enum Sort {
     Modified,
     Kind,
     Size,
+    Created,
+    Extension,
+    Permissions,
+    Location,
 }
 pub fn sort(entries: &mut [Entry], key: Sort, descending: bool) {
     entries.sort_by(|a, b| {
@@ -132,13 +140,25 @@ pub fn sort(entries: &mut [Entry], key: Sort, descending: bool) {
             Sort::Modified => a.modified.cmp(&b.modified),
             Sort::Kind => a.kind.cmp(&b.kind),
             Sort::Size => a.bytes.cmp(&b.bytes),
+            Sort::Created => a.created.cmp(&b.created),
+            Sort::Extension => a
+                .path
+                .extension()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .cmp(
+                    &b.path
+                        .extension()
+                        .map(|s| s.to_string_lossy().to_lowercase()),
+                ),
+            Sort::Permissions => a.mode.cmp(&b.mode),
+            Sort::Location => a.path.parent().cmp(&b.path.parent()),
         }
         .then_with(|| natural_cmp(&a.name.to_lowercase(), &b.name.to_lowercase()))
         .then_with(|| a.path.cmp(&b.path));
         if descending { order.reverse() } else { order }
     });
 }
-fn natural_cmp(a: &str, b: &str) -> Ordering {
+pub(crate) fn natural_cmp(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
     loop {
         match (a.peek(), b.peek()) {
@@ -728,27 +748,7 @@ pub fn human_size(bytes: u64) -> String {
     unreachable!()
 }
 pub fn date(time: SystemTime) -> String {
-    let secs = time
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let days = secs / 86400;
-    // Gregorian date from Unix days (UTC), valid for the full UI date range.
-    let z = days + 719468;
-    let era = z / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let mut y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    y += i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
-        secs % 86400 / 3600,
-        secs % 3600 / 60
-    )
+    crate::local_time::format(time)
 }
 
 #[cfg(test)]
@@ -1139,14 +1139,9 @@ mod tests {
         assert!(preview_text(&f.path("b")).is_err());
     }
     #[test]
-    fn formats_sizes_and_dates() {
+    fn formats_sizes() {
         assert_eq!(human_size(0), "0 B");
         assert_eq!(human_size(1500), "1.5 KB");
-        assert_eq!(date(UNIX_EPOCH), "1970-01-01 00:00");
-        assert_eq!(
-            date(UNIX_EPOCH + std::time::Duration::from_secs(1709164800)),
-            "2024-02-29 00:00"
-        );
     }
     #[test]
     fn directory_symlinks_open_and_list_their_target_contents() {

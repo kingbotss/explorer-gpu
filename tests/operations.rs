@@ -66,6 +66,36 @@ fn terminal_resolves_folders_files_and_symlinks_without_shell_interpretation() {
     assert!(native::terminal(&f.path("missing")).is_err());
 }
 #[test]
+fn open_with_rejects_missing_or_non_application_paths() {
+    let f = Fixture::new();
+    let not_app = f.path("folder");
+    std::fs::create_dir(&not_app).unwrap();
+    assert!(native::open_with(&not_app, &[]).is_err());
+    assert!(native::open_with(&f.path("missing.app"), &[]).is_err());
+}
+#[test]
+fn browses_and_selectively_extracts_native_zip_with_unicode_names() {
+    let f = Fixture::new();
+    let folder = f.path("folder 你好");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("one ' $.txt"), b"selected").unwrap();
+    std::fs::write(folder.join("two.txt"), b"other").unwrap();
+    let archive = f.path("test.zip");
+    native::compress(&folder, &archive).unwrap();
+    let cancel = AtomicBool::new(false);
+    let catalog = explorer::archive::Catalog::read(&archive, &cancel).unwrap();
+    let selected = PathBuf::from("folder 你好/one ' $.txt");
+    assert!(catalog.members.iter().any(|m| m.path == selected));
+    let extracted = catalog
+        .extract(&[selected.clone()], &f.0, &cancel, None)
+        .unwrap();
+    assert_eq!(
+        std::fs::read(extracted.path.join(selected)).unwrap(),
+        b"selected"
+    );
+    assert!(!extracted.path.join("folder 你好/two.txt").exists());
+}
+#[test]
 fn job_copy_generates_nonconflicting_names() {
     let f = Fixture::new();
     std::fs::write(f.path("file.txt"), "original").unwrap();
@@ -291,4 +321,96 @@ fn native_pdf_decoder_rejects_invalid_data() {
     let f = Fixture::new();
     std::fs::write(f.path("bad.pdf"), "not a PDF").unwrap();
     assert!(native::probe_media(&f.path("bad.pdf"), explorer::media::MediaKind::Pdf).is_err());
+}
+
+#[test]
+fn real_ffmpeg_conversion_produces_native_readable_media_and_cleans_up() {
+    use explorer::media::{MediaKind, conversion::Conversion};
+    use std::{
+        process::Command,
+        time::{Duration, Instant},
+    };
+    let ffmpeg = std::env::var_os("PATH")
+        .map(|p| {
+            std::env::split_paths(&p)
+                .map(|p| p.join("ffmpeg"))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .chain([
+            PathBuf::from("/opt/homebrew/bin/ffmpeg"),
+            PathBuf::from("/usr/local/bin/ffmpeg"),
+        ])
+        .find(|p| p.is_absolute() && p.is_file());
+    let Some(ffmpeg) = ffmpeg else {
+        eprintln!("FFmpeg not installed; optional real-codec conversion test skipped.");
+        return;
+    };
+    let f = Fixture::new();
+    for (name, kind, args) in [
+        (
+            "odd codec.mkv",
+            MediaKind::Video,
+            vec![
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=16x16:d=0.12",
+                "-c:v",
+                "ffv1",
+            ],
+        ),
+        (
+            "sound.opus",
+            MediaKind::Audio,
+            vec![
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=0.12",
+                "-c:a",
+                "libopus",
+            ],
+        ),
+        (
+            "picture.tga",
+            MediaKind::Image,
+            vec![
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=16x16:d=0.12",
+                "-frames:v",
+                "1",
+            ],
+        ),
+    ] {
+        let source = f.path(name);
+        let output = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
+            .args(args)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let original = std::fs::read(&source).unwrap();
+        let mut job = Conversion::start(&source, kind).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let prepared = loop {
+            if let Some(result) = job.poll() {
+                break result.as_ref().unwrap().path.clone();
+            }
+            assert!(Instant::now() < deadline, "conversion timed out: {name}");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(native::probe_media(&prepared, kind).unwrap() > 0, "{name}");
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        drop(job);
+        assert!(!prepared.exists());
+    }
 }

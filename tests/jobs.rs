@@ -380,6 +380,41 @@ fn batch_rename_uses_preview_identity_and_collects_a_single_undo_group() {
     assert!(!done.errors.is_empty());
     assert!(!f.path("next.txt").exists());
 }
+#[test]
+fn batch_rename_worker_applies_exact_scoped_preview_and_undo_restores_original() {
+    use explorer::batch::{self, MatchScope};
+    for (scope, expected) in [
+        (MatchScope::First, "01200.txt"),
+        (MatchScope::Last, "00012.txt"),
+        (MatchScope::All, "012.txt"),
+        (MatchScope::Prefix, "01200.txt"),
+        (MatchScope::Suffix, "00012.txt"),
+    ] {
+        let f = Fixture::new();
+        let source = f.path("0001200.txt");
+        fs::write(&source, b"original").unwrap();
+        let plan = batch::plan(
+            &[source.clone()],
+            &batch::Rules {
+                find: "00".into(),
+                scope,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let target = plan[0].to.clone();
+        assert_eq!(target, f.path(expected));
+        let done = run(Job::BatchRename(plan), false);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(done.changes.len(), 1);
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        let undo = run(Job::Undo(done.changes), false);
+        assert!(undo.errors.is_empty(), "{:?}", undo.errors);
+        assert_eq!(fs::read(source).unwrap(), b"original");
+        assert!(!target.exists());
+    }
+}
 
 #[test]
 fn destination_replaced_while_conflict_is_open_is_not_trashed() {

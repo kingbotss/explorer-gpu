@@ -27,6 +27,7 @@ pub struct FolderLayout {
     pub descending: bool,
     pub grid: bool,
     pub columns: [u16; 4],
+    pub presentation: crate::views::Presentation,
 }
 impl Session {
     pub fn location() -> PathBuf {
@@ -82,11 +83,44 @@ impl Session {
                             }
                             s.layouts.push(FolderLayout {
                                 path,
-                                sort: parts[1].parse::<u8>().unwrap_or(0).min(3),
+                                sort: parts[1].parse::<u8>().unwrap_or(0).min(7),
                                 descending: parts[2] == "1",
                                 grid: parts[3] == "1",
                                 columns,
+                                presentation: crate::views::Presentation {
+                                    view: if parts[3] == "1" {
+                                        crate::views::View::LargeIcons
+                                    } else {
+                                        crate::views::View::Details
+                                    },
+                                    ..Default::default()
+                                },
                             });
+                        }
+                    }
+                }
+                "presentation" => {
+                    let parts: Vec<_> = value.split_whitespace().collect();
+                    if parts.len() == 9 {
+                        if let Some(layout) = decode_path(parts[0])
+                            .and_then(|path| s.layouts.iter_mut().find(|l| l.path == path))
+                        {
+                            let mut presentation = crate::views::Presentation {
+                                view: crate::views::View::decode(parts[1].parse().unwrap_or(0)),
+                                group: crate::views::Group::decode(parts[2].parse().unwrap_or(0)),
+                                group_descending: parts[3] == "1",
+                                order: parts[4]
+                                    .split(',')
+                                    .filter_map(|s| {
+                                        s.parse().ok().and_then(crate::views::Column::decode)
+                                    })
+                                    .collect(),
+                                widths: std::array::from_fn(|i| {
+                                    parts[i + 5].parse().unwrap_or(160)
+                                }),
+                            };
+                            presentation.normalize();
+                            layout.presentation = presentation;
                         }
                     }
                 }
@@ -127,6 +161,23 @@ impl Session {
                 layout.columns[1],
                 layout.columns[2],
                 layout.columns[3]
+            ));
+            let p = &layout.presentation;
+            text.push_str(&format!(
+                "presentation {} {} {} {} {} {} {} {} {}\n",
+                encode_path(&layout.path),
+                p.view as u8,
+                p.group as u8,
+                u8::from(p.group_descending),
+                p.order
+                    .iter()
+                    .map(|c| (*c as u8).to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                p.widths[0],
+                p.widths[1],
+                p.widths[2],
+                p.widths[3]
             ));
         }
         let tmp = parent.join(format!(
@@ -176,7 +227,7 @@ pub(crate) fn encode_path(p: &Path) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
-pub(crate) fn decode_path(s: &str) -> Option<PathBuf> {
+pub fn decode_path(s: &str) -> Option<PathBuf> {
     if !s.len().is_multiple_of(2) || !s.is_ascii() {
         return None;
     }
@@ -220,5 +271,27 @@ mod tests {
             expand_path("folder", Path::new("/tmp")),
             PathBuf::from("/tmp/folder")
         );
+    }
+    #[test]
+    fn old_folder_layouts_migrate_without_losing_icon_mode_or_widths() {
+        let s = Session::decode("layout 2f746d70 3 1 1 300 180 120 100\n");
+        let layout = &s.layouts[0];
+        assert_eq!(layout.columns, [300, 180, 120, 100]);
+        assert_eq!(layout.presentation.view, crate::views::View::LargeIcons);
+        assert_eq!(layout.presentation.group, crate::views::Group::None);
+    }
+    #[test]
+    fn malformed_presentation_is_bounded_and_name_remains_visible() {
+        let s = Session::decode(
+            "layout 2f746d70 0 0 0 260 160 110 90\npresentation 2f746d70 255 255 0 3,3,99 0 65535 100 200\n",
+        );
+        let p = &s.layouts[0].presentation;
+        assert_eq!(p.view, crate::views::View::Details);
+        assert_eq!(p.group, crate::views::Group::None);
+        assert_eq!(
+            p.order,
+            [crate::views::Column::Name, crate::views::Column::Size]
+        );
+        assert_eq!(p.widths, [64, 1000, 100, 200]);
     }
 }

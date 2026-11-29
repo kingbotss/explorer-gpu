@@ -34,13 +34,36 @@ mod json_tools;
 mod native;
 #[path = "../../src/recovery_window.rs"]
 mod recovery_window;
+mod screenshot_window {
+    include!("../../src/screenshot_window.rs");
+    #[cfg(test)]
+    mod regression {
+        include!("screenshots.rs");
+    }
+}
+#[path = "../../src/storage_window.rs"]
+mod storage_window;
 #[path = "../../src/tools_window.rs"]
 mod tools_window;
+mod terminal_window {
+    include!("../../src/terminal_window.rs");
+    #[cfg(test)]
+    mod regression {
+        include!("terminal.rs");
+    }
+}
 mod app {
     include!("../../src/app.rs");
     #[cfg(test)]
     mod regression {
         include!("dispatch.rs");
+    }
+}
+mod archive_window {
+    include!("../../src/archive_window.rs");
+    #[cfg(test)]
+    mod regression {
+        include!("archive.rs");
     }
 }
 mod duplicates_window {

@@ -11,12 +11,84 @@ pub struct Rename {
     pub to: PathBuf,
     pub identity: Identity,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MatchScope {
+    #[default]
+    First,
+    Last,
+    All,
+    Prefix,
+    Suffix,
+}
+impl MatchScope {
+    pub const ALL: [Self; 5] = [
+        Self::First,
+        Self::Last,
+        Self::All,
+        Self::Prefix,
+        Self::Suffix,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::First => "First",
+            Self::Last => "Last",
+            Self::All => "All",
+            Self::Prefix => "Beginning",
+            Self::Suffix => "End",
+        }
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::First => "Replace only the first match in each base name.",
+            Self::Last => "Replace only the last match in each base name.",
+            Self::All => "Replace every non-overlapping match in each base name.",
+            Self::Prefix => "Replace once, only when the base name begins with the match.",
+            Self::Suffix => "Replace once, only when the base name ends with the match.",
+        }
+    }
+    fn replace(self, name: &str, find: &str, replacement: &str) -> String {
+        if find.is_empty() {
+            return name.into();
+        }
+        match self {
+            Self::All => name.replace(find, replacement),
+            Self::First => name.replacen(find, replacement, 1),
+            Self::Last => {
+                if let Some(start) = name.rfind(find) {
+                    format!(
+                        "{}{}{}",
+                        &name[..start],
+                        replacement,
+                        &name[start + find.len()..]
+                    )
+                } else {
+                    name.into()
+                }
+            }
+            Self::Prefix => {
+                if let Some(rest) = name.strip_prefix(find) {
+                    format!("{replacement}{rest}")
+                } else {
+                    name.into()
+                }
+            }
+            Self::Suffix => {
+                if let Some(rest) = name.strip_suffix(find) {
+                    format!("{rest}{replacement}")
+                } else {
+                    name.into()
+                }
+            }
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Rules {
     pub pattern: String,
     pub find: String,
     pub replacement: String,
     pub start: usize,
+    pub scope: MatchScope,
 }
 impl Default for Rules {
     fn default() -> Self {
@@ -25,6 +97,7 @@ impl Default for Rules {
             find: String::new(),
             replacement: String::new(),
             start: 1,
+            scope: MatchScope::default(),
         }
     }
 }
@@ -54,11 +127,7 @@ pub fn plan(paths: &[PathBuf], rules: &Rules) -> io::Result<Vec<Rename>> {
                 .map(|s| format!(".{}", s.to_string_lossy()))
                 .unwrap_or_default()
         };
-        let changed = if rules.find.is_empty() {
-            stem.into()
-        } else {
-            stem.replace(&rules.find, &rules.replacement)
-        };
+        let changed = rules.scope.replace(stem, &rules.find, &rules.replacement);
         let mut output = String::new();
         let mut rest = rules.pattern.as_str();
         while let Some(start) = rest.find('{') {
@@ -136,4 +205,148 @@ pub fn plan(paths: &[PathBuf], rules: &Rules) -> io::Result<Vec<Rename>> {
         });
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "explorer-rename-matches-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+        fn file(&self, name: &str) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::write(&path, b"original").unwrap();
+            path
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    #[test]
+    fn repeated_zeros_have_explicit_first_last_all_and_anchored_results() {
+        let f = Fixture::new();
+        let source = f.file("0001200.txt");
+        for (scope, expected) in [
+            (MatchScope::First, "01200.txt"),
+            (MatchScope::Last, "00012.txt"),
+            (MatchScope::All, "012.txt"),
+            (MatchScope::Prefix, "01200.txt"),
+            (MatchScope::Suffix, "00012.txt"),
+        ] {
+            let rules = Rules {
+                find: "00".into(),
+                scope,
+                ..Default::default()
+            };
+            let result = plan(&[source.clone()], &rules).unwrap();
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].to, f.0.join(expected));
+            assert!(source.exists());
+        }
+        assert_eq!(Rules::default().scope, MatchScope::First);
+    }
+    #[test]
+    fn only_all_replaces_every_non_overlapping_match_and_never_reprocesses_replacement() {
+        assert_eq!(MatchScope::First.replace("000", "00", "X"), "X0");
+        assert_eq!(MatchScope::Last.replace("000", "00", "X"), "0X");
+        assert_eq!(MatchScope::All.replace("0000", "00", "X"), "XX");
+        assert_eq!(
+            MatchScope::First.replace("0001200", "00", "0000"),
+            "000001200"
+        );
+        assert_eq!(
+            MatchScope::All.replace("0001200", "00", "0000"),
+            "00000120000"
+        );
+    }
+    #[test]
+    fn anchored_matches_do_not_replace_internal_matches_and_empty_find_is_disabled() {
+        for scope in MatchScope::ALL {
+            assert_eq!(scope.replace("0001200", "", "X"), "0001200");
+            assert_eq!(scope.replace("0001200", "missing", "X"), "0001200");
+        }
+        assert_eq!(MatchScope::Prefix.replace("a00b", "00", "X"), "a00b");
+        assert_eq!(MatchScope::Suffix.replace("a00b", "00", "X"), "a00b");
+    }
+    #[test]
+    fn unicode_literals_and_extensions_are_preserved() {
+        let f = Fixture::new();
+        let source = f.file("猫00猫00😀.00");
+        for (scope, expected) in [
+            (MatchScope::First, "猫X猫00😀.00"),
+            (MatchScope::Last, "猫00猫X😀.00"),
+            (MatchScope::All, "猫X猫X😀.00"),
+        ] {
+            let rules = Rules {
+                find: "00".into(),
+                replacement: "X".into(),
+                scope,
+                ..Default::default()
+            };
+            assert_eq!(
+                plan(&[source.clone()], &rules).unwrap()[0].to,
+                f.0.join(expected)
+            );
+        }
+        assert_eq!(MatchScope::Last.replace("猫😀猫😀", "猫", "犬"), "猫😀犬😀");
+        assert_eq!(MatchScope::First.replace("ABCabc", "abc", "X"), "ABCX");
+    }
+    #[test]
+    fn match_scopes_apply_to_whole_directory_names_and_literal_replacements() {
+        let f = Fixture::new();
+        let source = f.0.join("00.folder00");
+        std::fs::create_dir(&source).unwrap();
+        let rules = Rules {
+            find: "00".into(),
+            replacement: "{n}".into(),
+            scope: MatchScope::Suffix,
+            ..Default::default()
+        };
+        assert_eq!(
+            plan(&[source], &rules).unwrap()[0].to,
+            f.0.join("00.folder{n}")
+        );
+    }
+    #[test]
+    fn scoped_replacements_still_reject_existing_and_duplicate_targets() {
+        let f = Fixture::new();
+        let a = f.file("00a.txt");
+        let b = f.file("a00.txt");
+        let rules = Rules {
+            find: "00".into(),
+            scope: MatchScope::All,
+            ..Default::default()
+        };
+        assert!(
+            plan(&[a.clone(), b], &rules)
+                .unwrap_err()
+                .to_string()
+                .contains("same name")
+        );
+        let target = f.file("a.txt");
+        assert!(
+            plan(
+                &[a.clone()],
+                &Rules {
+                    scope: MatchScope::First,
+                    ..rules
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(a).unwrap(), b"original");
+        assert_eq!(std::fs::read(target).unwrap(), b"original");
+    }
 }

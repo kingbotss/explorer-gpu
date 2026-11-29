@@ -85,6 +85,9 @@ pub fn create(
 }
 
 impl TerminalWindow {
+    pub(crate) fn session_id(&self) -> u64 {
+        self.session.id
+    }
     pub(crate) fn directory(&self) -> &Path {
         &self.session.directory
     }
@@ -724,14 +727,16 @@ impl Render for TerminalWindow {
             "Ending session…".into()
         } else if self.alive {
             format!(
-                "{} · {} × {}",
+                "Session #{} · {} · {} × {}",
+                self.session.id,
                 self.session.shell.display(),
                 self.screen.cols,
                 self.screen.rows
             )
         } else {
             format!(
-                "Session exited{}",
+                "Session #{} exited{}",
+                self.session.id,
                 self.exit.map(|n| format!(" ({n})")).unwrap_or_default()
             )
         };

@@ -2281,3 +2281,194 @@ fn application_quit_reviews_every_embedded_terminal_before_termination(cx: &mut 
     assert_eq!(quit::terminated(), 1);
     cx.read(|cx| assert_eq!(cx.windows().len(), 1));
 }
+
+#[gpui::test]
+fn tab_shortcuts_work_from_text_inputs_and_keep_view_shortcuts(cx: &mut TestAppContext) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    f.visual.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.new_tab(f.path.clone(), window, cx);
+            v.new_tab(f.path.clone(), window, cx);
+        })
+    });
+    f.visual.simulate_keystrokes("cmd-l");
+    f.visual.simulate_keystrokes("ctrl-tab");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 0));
+    f.visual.simulate_keystrokes("ctrl-shift-tab");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 2));
+    f.visual.simulate_keystrokes("cmd-shift-[");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 1));
+    f.visual.simulate_keystrokes("cmd-shift-]");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 2));
+    f.visual.simulate_keystrokes("alt-cmd-1");
+    f.visual.simulate_keystrokes("cmd-2");
+    f.visual.read(|cx| {
+        assert_eq!(view.read(cx).active, 0);
+        assert!(view.read(cx).settings.grid);
+    });
+    f.visual.simulate_keystrokes("alt-cmd-2");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 1));
+    f.visual.simulate_keystrokes("alt-cmd-9");
+    f.visual.simulate_keystrokes("alt-cmd-8");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 2));
+    f.visual
+        .update(|window, cx| view.update(cx, |v, cx| v.perform(super::Action::Help, window, cx)));
+    f.visual.simulate_keystrokes("ctrl-tab");
+    f.visual.read(|cx| {
+        assert_eq!(view.read(cx).active, 2);
+        assert!(view.read(cx).modal.is_some());
+    });
+}
+
+fn wait_terminal_output(
+    f: &mut Fixture,
+    terminal: &Entity<crate::terminal_window::TerminalWindow>,
+    text: &str,
+) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        f.visual
+            .update(|window, cx| terminal.update(cx, |t, cx| t.test_poll(window, cx)));
+        if f.visual
+            .read(|cx| terminal.read(cx).test_text().contains(text))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "Missing {text}: {}",
+            f.visual.read(|cx| terminal.read(cx).test_text())
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+#[gpui::test]
+fn terminal_tab_shortcuts_do_not_reach_the_shell_and_sessions_have_distinct_titles(
+    cx: &mut TestAppContext,
+) {
+    let mut f = Fixture::new(cx, false, false);
+    let view = f.view.clone();
+    let (a,b)=f.visual.update(|window,cx|view.update(cx,|v,cx|{
+        v.perform(super::Action::BuiltinTerminal,window,cx);
+        let a=v.tab().terminal.clone().unwrap();
+        v.perform(super::Action::NewTab,window,cx);
+        let b=v.tab().terminal.clone().unwrap();
+        assert_ne!(a.read(cx).session_id(),b.read(cx).session_id());
+        assert_ne!(v.tabs[1].title(cx),v.tabs[2].title(cx));
+        assert_eq!(a.read(cx).directory(),b.read(cx).directory());
+        v.switch_tab(1,window,cx);
+        a.update(cx,|t,cx|t.test_send("printf 'READY_%s\\n' SHORTCUT; read -r value; printf 'INPUT_%s\\n' \"$value\"\r",cx));
+        (a,b)
+    }));
+    wait_terminal_output(&mut f, &a, "READY_SHORTCUT");
+    f.visual.simulate_keystrokes("ctrl-tab");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 2));
+    f.visual.simulate_keystrokes("ctrl-shift-tab");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 1));
+    f.visual.simulate_keystrokes("cmd-shift-]");
+    f.visual.simulate_keystrokes("cmd-shift-[");
+    f.visual
+        .update(|_, cx| a.update(cx, |t, cx| t.test_send("OK\r", cx)));
+    wait_terminal_output(&mut f, &a, "INPUT_OK");
+    f.visual.simulate_keystrokes("tab shift-tab");
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 1));
+    f.visual.simulate_keystrokes("alt-cmd-9");
+    f.visual
+        .update(|window, cx| assert!(b.read(cx).focus_handle().is_focused(window)));
+    f.visual.read(|cx| assert_eq!(view.read(cx).active, 2));
+}
+#[gpui::test]
+fn tabs_menu_scrolls_to_overflow_tabs_and_closes_on_selection_escape_or_tools(
+    cx: &mut TestAppContext,
+) {
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let root = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            if w.split {
+                w.toggle(window, cx);
+            }
+            w.left.update(cx, |v, cx| {
+                v.tabs = (0..14)
+                    .map(|i| Tab::new(100 + i, explorer::session::home()))
+                    .collect();
+                v.active = 0;
+                v.next_tab = 114;
+                v.focus.focus(window);
+                cx.notify();
+            });
+        })
+    });
+    visual.run_until_parked();
+    let button = visual.debug_bounds("workspace-tabs").unwrap();
+    let tools = visual.debug_bounds("workspace-tools").unwrap();
+    assert!(button.left() >= tools.right());
+    visual.simulate_click(button.center(), Modifiers::none());
+    let menu = visual.debug_bounds("workspace-tabs-menu").unwrap();
+    visual.simulate_mouse_move(menu.center(), None, Modifiers::none());
+    visual.simulate_event(gpui::ScrollWheelEvent {
+        position: menu.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+        ..Default::default()
+    });
+    visual.run_until_parked();
+    visual.read(|cx| assert!(root.read(cx).tabs_scroll.offset().y < px(0.)));
+    let last = visual.debug_bounds("workspace-tab-left-113").unwrap();
+    assert!(menu.contains(&last.center()));
+    visual.simulate_click(last.center(), Modifiers::none());
+    visual.read(|cx| {
+        let w = root.read(cx);
+        assert!(!w.tabs_open);
+        assert_eq!(w.left.read(cx).active, 13);
+    });
+    visual.simulate_click(button.center(), Modifiers::none());
+    visual.simulate_keystrokes("ctrl-tab");
+    visual.read(|cx| {
+        assert!(!root.read(cx).tabs_open);
+        assert_eq!(root.read(cx).left.read(cx).active, 0);
+    });
+    visual.simulate_click(button.center(), Modifiers::none());
+    visual.simulate_keystrokes("escape");
+    visual.read(|cx| assert!(!root.read(cx).tabs_open));
+    visual.simulate_click(button.center(), Modifiers::none());
+    visual.simulate_click(tools.center(), Modifiers::none());
+    visual.read(|cx| {
+        assert!(root.read(cx).tools_open);
+        assert!(!root.read(cx).tabs_open);
+    });
+    visual.update(|window, _| window.remove_window());
+}
+#[gpui::test]
+fn tab_shortcuts_and_tabs_menu_target_the_correct_split_pane(cx: &mut TestAppContext) {
+    let window = cx.add_window(|window, cx| super::Workspace::new(window, cx));
+    let root = window.root(cx).unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    visual.update(|window, cx| {
+        root.update(cx, |w, cx| {
+            if !w.split {
+                w.toggle(window, cx);
+            }
+            w.right.as_ref().unwrap().update(cx, |v, cx| {
+                v.new_tab(explorer::session::home(), window, cx);
+            });
+        })
+    });
+    visual.simulate_keystrokes("ctrl-tab");
+    visual.read(|cx| {
+        let w = root.read(cx);
+        assert_eq!(w.right.as_ref().unwrap().read(cx).active, 0);
+        assert_eq!(w.left.read(cx).active, 0);
+    });
+    let button = visual.debug_bounds("workspace-tabs").unwrap();
+    visual.simulate_click(button.center(), Modifiers::none());
+    let right = visual.debug_bounds("workspace-tab-right-1000001").unwrap();
+    visual.simulate_click(right.center(), Modifiers::none());
+    visual.read(|cx| {
+        let w = root.read(cx);
+        assert_eq!(w.right.as_ref().unwrap().read(cx).active, 1);
+        assert_eq!(w.left.read(cx).active, 0);
+    });
+    visual.update(|window, _| window.remove_window());
+}

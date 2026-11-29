@@ -2,7 +2,7 @@
 
 A native Rust + GPUI file manager with a Windows 11 Explorer-style interface: neutral surfaces, compact tabs and command bar, yellow folder icons, a navigation tree, details/grid views, and an optional preview pane. GPUI renders the interface directly; there is no browser or webview.
 
-**Version 0.10.0 built.** Built-in terminals now open as Explorer tabs with independent shell sessions. Media viewers navigate between images, videos, and audio in the same folder, with expanded format recognition and an optional cancellable FFmpeg fallback for files macOS cannot decode. Compiler checks and all 333 tests pass (167 core, 11 worker, 19 native-operation, and 136 rendered GPUI tests), including real FFmpeg conversion tests. The optimized release, ad hoc app signature, and DMG checksum are verified; the installer is `dist/Explorer-0.10.0-macOS.dmg`. Full Windows Explorer/Finder parity and Windows builds are not claimed.
+**Version 0.10.1 built.** Adds keyboard tab switching, a scrollable Tabs menu beside Tools, and visible terminal session numbers with unique shell session IDs. Terminals remain independent even when opened in the same folder. Media viewers navigate between images, videos, and audio in the same folder, with expanded format recognition and an optional cancellable FFmpeg fallback for files macOS cannot decode. Compiler checks and all 337 tests pass (167 core, 11 worker, 19 native-operation, and 140 rendered GPUI tests), including real FFmpeg conversion tests. The optimized release, ad hoc app signature, and DMG checksum are verified; the installer is `dist/Explorer-0.10.1-macOS.dmg`. Full Windows Explorer/Finder parity and Windows builds are not claimed.
 
 ## Run
 
@@ -83,11 +83,11 @@ The viewer first tries macOS decoding. If that fails and **FFmpeg is installed**
 
 ## Built-in terminal tabs
 
-Right-click a folder or file and choose **Open Built-in Terminal**. A folder starts the shell there; a file uses its containing folder. The background menu uses the folder being browsed, even with another item selected. Folder symlinks resolve to their target. Each invocation opens a terminal tab in the current Explorer pane, alongside folder tabs, with its own PTY, shell, working directory, and output. Switching tabs preserves running commands and output. Nothing opens automatically. **Open in Terminal** and the existing toolbar command still launch macOS Terminal externally. The command palette also offers Open built-in terminal tab.
+Right-click a folder or file and choose **Open Built-in Terminal**. A folder starts the shell there; a file uses its containing folder. The background menu uses the folder being browsed, even with another item selected. Folder symlinks resolve to their target. Each invocation opens a terminal tab in the current Explorer pane, alongside folder tabs, with its own PTY, shell, working directory, and output. Switching tabs preserves running commands and output. Terminal tabs show a distinct session number even when several start in the same folder, and each shell receives its own `TERM_SESSION_ID`. Nothing opens automatically. **Open in Terminal** and the existing toolbar command still launch macOS Terminal externally. The command palette also offers Open built-in terminal tab.
 
 The built-in terminal runs your `$SHELL` as an interactive login shell (falling back to `/bin/zsh`). Directory paths are passed directly as the process working directory without inserting them into shell commands. The terminal supports ordinary shell editing, Tab completion and job control; Ctrl+C/D/Z; arrows and function keys; common ANSI cursor/erase/scroll/color sequences, 16/256/RGB colors, alternate-screen applications, bracketed paste, and basic mouse reporting. GPUI paints a fixed-cell terminal screen; the app uses neither a webview nor a native text control for this terminal.
 
-Use **New terminal tab**, **Command N**, or **Command T** while a terminal is active for another independent terminal tab in the same starting folder. **Command C/V** copy selected output/paste text; drag across output to select, or use Command A. Shift-drag selects text when a terminal application has enabled mouse reporting. The mouse wheel and scrollbar browse scrollback. **Command K** / Clear history clears scrollback; Ctrl+L remains the shell's screen-redraw command. **Command +/−/0** changes/resets the font size. Native text input supports UTF-8 and IME composition. Paste is bounded to 1 MiB and filters embedded escape/control sequences other than newlines/tabs. Terminal output cannot update the system clipboard via OSC 52.
+Use **New terminal tab**, **Command N**, or **Command T** while a terminal is active for another independent terminal tab in the same starting folder. **Control Tab** / **Control Shift Tab** and **Command Shift ]** / **Command Shift [** switch between folder and tool tabs in the focused pane; **Option Command 1–8** selects a numbered tab and **Option Command 9** selects the last. Plain Tab and Shift Tab still go to the shell for completion. **Command C/V** copy selected output/paste text; drag across output to select, or use Command A. Shift-drag selects text when a terminal application has enabled mouse reporting. The mouse wheel and scrollbar browse scrollback. **Command K** / Clear history clears scrollback; Ctrl+L remains the shell's screen-redraw command. **Command +/−/0** changes/resets the font size. Native text input supports UTF-8 and IME composition. Paste is bounded to 1 MiB and filters embedded escape/control sequences other than newlines/tabs. Terminal output cannot update the system clipboard via OSC 52.
 
 Window resizing updates the PTY dimensions. Scrollback is bounded to 3,000 lines and 300,000 cells, output/input queues apply backpressure, and the visible grid is limited to 300 columns × 120 rows. Existing wrapped scrollback does not fully reflow on resize, complex joined-emoji layout is limited, and this implements common VT/ANSI sequences rather than complete xterm compatibility (graphics/image protocols, all terminal extensions, and configurable keymaps are not implemented). Test complex full-screen tools in a live macOS session; the external Terminal option remains available.
 
@@ -137,11 +137,15 @@ Editor recovery snapshots are written in the background about every two seconds 
 
 For `.json`/`.ipynb`, Validate JSON reports line/column errors and highlights the affected line. Automatic validation runs for documents up to 1 MB; the button validates larger supported documents. Format JSON is a single undoable edit and preserves key order, duplicate keys, Unicode strings, number literals (including arbitrary-precision numbers), encoding, and line-ending style. It does not save automatically. Go to line accepts a positive line or `line:column`, counts Unicode scalar columns, and reveals the caret; Command L focuses that input.
 
+Use **Tabs** beside **Tools** to list every open tab, including those beyond the visible strip. The scrollable list shows tab names, folder paths, terminal session numbers, and the active tab; dual-pane windows group tabs by pane.
+
 ## Keyboard shortcuts
 
 | Action | Shortcut |
 | --- | --- |
 | New / close tab | Command T / Command W |
+| Next / previous tab | Control Tab / Control Shift Tab, or Command Shift ] / Command Shift [ |
+| Jump to tab 1–8 / last tab | Option Command 1–8 / Option Command 9 |
 | Go to path / search | Command L / Command F |
 | Search subfolders | Enter in search field |
 | Back / forward / up | Command [ / Command ] / Command Up |

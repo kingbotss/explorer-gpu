@@ -9,7 +9,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     time::{Duration, Instant},
@@ -33,6 +33,7 @@ unsafe extern "C" {
     fn ioctl(fd: c_int, request: u64, ...) -> c_int;
     fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
 }
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 const TIOCSWINSZ: u64 = 0x80087467;
 const TIOCSCTTY: u64 = 0x20007461;
 #[derive(Debug)]
@@ -46,6 +47,7 @@ enum Request {
     Resize(u16, u16),
 }
 pub struct Session {
+    pub id: u64,
     tx: SyncSender<Request>,
     pub events: Receiver<Event>,
     stop: Arc<AtomicBool>,
@@ -88,6 +90,7 @@ impl Session {
         shell: PathBuf,
     ) -> io::Result<Self> {
         let directory = Self::directory(path)?;
+        let id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         if std::env::var_os("LANG").is_none() && !cmd.get_envs().any(|(key, _)| key == "LANG") {
             cmd.env("LANG", "en_US.UTF-8");
         }
@@ -126,6 +129,10 @@ impl Session {
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .env("TERM_PROGRAM", "Explorer")
+            .env(
+                "TERM_SESSION_ID",
+                format!("explorer-{}-{id}", std::process::id()),
+            )
             .env_remove("COLUMNS")
             .env_remove("LINES")
             .stdin(Stdio::from(slave.try_clone()?))
@@ -150,6 +157,7 @@ impl Session {
         let cancel = stop.clone();
         std::thread::spawn(move || worker(master, child, requests, output, cancel));
         Ok(Self {
+            id,
             tx,
             events,
             stop,
@@ -402,8 +410,17 @@ mod tests {
     #[test]
     fn independent_sessions_do_not_share_input_or_output() {
         let f = Fixture::new();
-        let a = start(&f.0, "IFS= read -r line; printf 'A:%s' \"$line\"");
-        let b = start(&f.0, "IFS= read -r line; printf 'B:%s' \"$line\"");
+        let a = start(
+            &f.0,
+            "IFS= read -r line; printf 'A:%s:ID=%s' \"$line\" \"$TERM_SESSION_ID\"",
+        );
+        let b = start(
+            &f.0,
+            "IFS= read -r line; printf 'B:%s:ID=%s' \"$line\" \"$TERM_SESSION_ID\"",
+        );
+        assert_ne!(a.id, b.id);
+        let a_id = format!("ID=explorer-{}-{}", std::process::id(), a.id);
+        let b_id = format!("ID=explorer-{}-{}", std::process::id(), b.id);
         a.write(b"one\r".to_vec()).unwrap();
         b.write(b"two\r".to_vec()).unwrap();
         let (a, _) = collect(&a);
@@ -411,6 +428,9 @@ mod tests {
         let a = String::from_utf8_lossy(&a);
         let b = String::from_utf8_lossy(&b);
         assert!(a.contains("A:one"));
+        assert!(a.contains(&a_id));
+        assert!(!a.contains(&b_id));
+        assert!(b.contains(&b_id));
         assert!(!a.contains("two"));
         assert!(b.contains("B:two"));
     }

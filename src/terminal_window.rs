@@ -43,6 +43,7 @@ struct Frame {
 }
 pub(crate) struct TerminalWindow {
     embedded: bool,
+    poll_task: Task<()>,
     session: Session,
     directory: PathBuf,
     screen: Screen,
@@ -152,21 +153,11 @@ impl TerminalWindow {
                 .unwrap_or(true)
             });
         }
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                Timer::after(Duration::from_millis(20)).await;
-                if this
-                    .update_in(cx, |this, window, cx| this.poll(window, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
+        let poll_task = Self::poll_task(window, cx);
         let directory = session.current_directory();
         Self {
             embedded,
+            poll_task,
             session,
             directory,
             screen: Screen::new(100, 30),
@@ -189,6 +180,31 @@ impl TerminalWindow {
             blink: true,
             last_blink: Instant::now(),
         }
+    }
+    pub(crate) fn can_move(&self) -> bool {
+        self.pending.is_none() && !self.ending
+    }
+    pub(crate) fn rebind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Dropping the old task cancels its source-window polling. The PTY stays intact.
+        self.poll_task = Self::poll_task(window, cx);
+        self.bounds = None;
+        self.dragging = false;
+        self.scroll_drag = false;
+        self.composition = Text::default();
+        cx.notify();
+    }
+    fn poll_task(window: &Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                Timer::after(Duration::from_millis(20)).await;
+                if this
+                    .update_in(cx, |this, window, cx| this.poll(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
     }
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let was_alive = self.alive;

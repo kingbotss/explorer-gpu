@@ -13,12 +13,17 @@ mod screenshot_window;
 mod storage_window;
 mod terminal_window;
 mod tools_window;
-use gpui::{prelude::*, *};
+use gpui::*;
 actions!(
     explorer,
     [
         Quit,
         NewTab,
+        NewFolderTab,
+        NewTerminalTab,
+        NewWindow,
+        NewFolderWindow,
+        NewTerminalWindow,
         NewFolder,
         CopyFiles,
         PasteFiles,
@@ -54,6 +59,13 @@ fn main() {
                     name: "File".into(),
                     items: vec![
                         MenuItem::action("New Tab", NewTab),
+                        MenuItem::action("New Folder Tab", NewFolderTab),
+                        MenuItem::action("New Terminal Tab", NewTerminalTab),
+                        MenuItem::separator(),
+                        MenuItem::action("New Window", NewWindow),
+                        MenuItem::action("New Folder Window", NewFolderWindow),
+                        MenuItem::action("New Terminal Window", NewTerminalWindow),
+                        MenuItem::separator(),
                         MenuItem::action("New Folder", NewFolder),
                     ],
                 },
@@ -75,21 +87,7 @@ fn main() {
                     items: vec![MenuItem::action("Keyboard Shortcuts", ShowHelp)],
                 },
             ]);
-            let bounds = Bounds::centered(None, size(px(1320.), px(840.)), cx);
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(1020.), px(640.))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("File Explorer".into()),
-                        appears_transparent: true,
-                        traffic_light_position: Some(point(px(18.), px(12.))),
-                    }),
-                    ..Default::default()
-                },
-                |window, cx| cx.new(|cx| app::Workspace::new(window, cx)),
-            )
-            .expect("Could not open the Explorer window");
+            app::open_workspace(None, cx).expect("Could not open the Explorer window");
             native::set_main_window_count(cx.windows().len());
             recovery_window::startup(cx);
             cx.activate(true);
